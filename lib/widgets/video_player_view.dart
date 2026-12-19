@@ -49,6 +49,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   String? _errorLink;
   String _normalizedUrl = '';
   String _iframeHtml = '';
+  bool _triedWebViewFallback = false;
 
   bool _controlsVisible = true;
   bool _showBigPlay = false;
@@ -77,6 +78,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   Timer? _hideTimer;
   Timer? _saveTimer;
+  Timer? _initTimeout;
   DateTime _lastSetState = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime? _lastTapTime;
   int _lastTapRegion = -1;
@@ -111,6 +113,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   }
 
   void _disposeMedia() {
+    _initTimeout?.cancel();
     _setAutoPip(false);
     _controller?.removeListener(_onVideoTick);
     _controller?.dispose();
@@ -137,7 +140,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     return const Rational(16, 9);
   }
 
-  // ✅ Auto-PiP dono ke liye (Native + WebView)
   Future<void> _setAutoPip(bool enable) async {
     try {
       if (enable) {
@@ -184,7 +186,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
-  /// Archive.org / CDN redirects resolve karta hai
   Future<String> _resolveFinalUrl(String url) async {
     final client = HttpClient();
     client.connectionTimeout = const Duration(seconds: 10);
@@ -262,6 +263,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       _controller = null;
       _webController = null;
       _webVideoPlaying = false;
+      _triedWebViewFallback = false;
     });
 
     final raw = widget.rawUrl.trim();
@@ -332,12 +334,22 @@ $content
     v.addEventListener('ended', function(){
       try { PipBridge.postMessage('pause'); } catch(e){}
     });
+    v.addEventListener('loadedmetadata', function(){
+      try {
+        if (!v.paused) PipBridge.postMessage('play|' + (v.videoWidth||16) + '|' + (v.videoHeight||9));
+        else PipBridge.postMessage('meta|' + (v.videoWidth||16) + '|' + (v.videoHeight||9));
+      } catch(e){}
+    });
     if (!v.paused) {
       try { PipBridge.postMessage('play|' + (v.videoWidth||16) + '|' + (v.videoHeight||9)); } catch(e){}
     }
   }
   attach();
   setInterval(attach, 1000);
+  setTimeout(function(){
+    var v = document.querySelector('video');
+    if (v) { try { v.play(); } catch(e){} }
+  }, 500);
 })();
 </script>
 </body>
@@ -354,15 +366,19 @@ $content
         'PipBridge',
         onMessageReceived: (JavaScriptMessage message) {
           final msg = message.message;
-          if (msg.startsWith('play')) {
-            _webVideoPlaying = true;
+          if (msg.startsWith('play') || msg.startsWith('meta')) {
+            final isPlaying = msg.startsWith('play');
+            _webVideoPlaying = isPlaying;
             final parts = msg.split('|');
             if (parts.length >= 3) {
               final w = double.tryParse(parts[1]) ?? 16;
               final h = double.tryParse(parts[2]) ?? 9;
-              if (w > 0 && h > 0) _webAspectRatio = w / h;
+              if (w > 0 && h > 0) {
+                _webAspectRatio = w / h;
+                widget.onAspectRatio?.call(_webAspectRatio);
+              }
             }
-            _setAutoPip(true);
+            if (isPlaying) _setAutoPip(true);
           } else if (msg == 'pause') {
             _webVideoPlaying = false;
             _setAutoPip(false);
@@ -387,7 +403,6 @@ $content
     return controller;
   }
 
-  // ✅ Java app jaisa PiP focus CSS
   void _applyWebViewPipLayout(bool isPip) {
     if (_webController == null || !_useWebView) return;
     final String js;
@@ -452,6 +467,48 @@ $content
     });
   }
 
+  /// ✅ Automatic fallback to WebView (Native fail hone par)
+  Future<void> _fallbackToWebView(String reason) async {
+    if (_triedWebViewFallback) {
+      _showPlaybackError(
+        'Video native aur WebView dono me load nahi ho paya.\n$reason',
+      );
+      return;
+    }
+    _triedWebViewFallback = true;
+    debugPrint('Auto fallback to WebView: $reason');
+
+    _setAutoPip(false);
+    _controller?.removeListener(_onVideoTick);
+    _controller?.dispose();
+    _controller = null;
+
+    if (_normalizedUrl.isEmpty && _iframeHtml.isEmpty) {
+      _showPlaybackError('Video link missing');
+      return;
+    }
+
+    _update(() {
+      _loading = true;
+      _error = null;
+      _useWebView = false;
+      _loadSub = 'Trying WebView player…';
+      _progress = 0.6;
+    });
+
+    try {
+      if (_iframeHtml.isNotEmpty) {
+        await _startWebViewHtml(_wrapHtml(_iframeHtml));
+      } else if (_isEmbedUrl(_normalizedUrl)) {
+        await _startWebViewUrl(_normalizedUrl);
+      } else {
+        await _startWebViewVideo(_normalizedUrl);
+      }
+    } catch (e) {
+      _showPlaybackError('WebView fallback failed: $e');
+    }
+  }
+
   Future<void> _startNativePlayer(String url) async {
     try {
       _update(() => _loadSub = 'Resolving link…');
@@ -471,11 +528,23 @@ $content
       );
       _controller = c;
       c.addListener(_onVideoTick);
-      await c.initialize().timeout(const Duration(seconds: 25));
+
+      // ✅ 12 sec timeout -> auto WebView fallback
+      _initTimeout?.cancel();
+      _initTimeout = Timer(const Duration(seconds: 12), () {
+        if (!mounted) return;
+        final ctrl = _controller;
+        if (ctrl != null && !ctrl.value.isInitialized) {
+          _fallbackToWebView('Native player timeout');
+        }
+      });
+
+      await c.initialize();
+      _initTimeout?.cancel();
 
       if (!mounted) return;
       if (c.value.hasError) {
-        _showPlaybackError(c.value.errorDescription ?? 'Native player error');
+        _fallbackToWebView(c.value.errorDescription ?? 'Native player error');
         return;
       }
 
@@ -526,9 +595,7 @@ $content
             ctrl.value.isInitialized &&
             ctrl.value.size.width == 0 &&
             !ctrl.value.hasError) {
-          _showPlaybackError(
-            'Ye video codec/format supported nahi hai. WebView ya external player me kholo.',
-          );
+          _fallbackToWebView('Unsupported codec/format');
         }
       });
 
@@ -537,13 +604,12 @@ $content
       });
     } catch (e) {
       debugPrint('Native video init failed: $e');
-      _showPlaybackError(
-        'Video native player me load nahi ho paya. Retry karo, WebView me kholo ya external player me kholo.',
-      );
+      _fallbackToWebView('Native init error');
     }
   }
 
   void _showPlaybackError(String msg) {
+    _initTimeout?.cancel();
     _setAutoPip(false);
     _update(() {
       _loading = false;
@@ -557,7 +623,7 @@ $content
     final c = _controller;
     if (c == null || !mounted) return;
     if (c.value.hasError) {
-      _showPlaybackError(c.value.errorDescription ?? 'Playback error');
+      _fallbackToWebView(c.value.errorDescription ?? 'Playback error');
       return;
     }
 
@@ -853,6 +919,7 @@ $content
 
   @override
   void dispose() {
+    _initTimeout?.cancel();
     _setAutoPip(false);
     _hideTimer?.cancel();
     _saveTimer?.cancel();
@@ -909,7 +976,8 @@ $content
                     child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        _webOverlayBtn(Icons.picture_in_picture_alt, 'PiP', _enterPip),
+                        _webOverlayBtn(
+                            Icons.picture_in_picture_alt, 'PiP', _enterPip),
                         const SizedBox(width: 6),
                         _webOverlayBtn(
                           Icons.open_in_new,
@@ -1514,7 +1582,7 @@ $content
             ),
             const SizedBox(height: 6),
             const Text(
-              'Tap retry or open in WebView / external player.',
+              'Tap retry or open in external player.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, color: Color(0xFF9aa1b1)),
             ),
@@ -1530,16 +1598,6 @@ $content
                   ),
                   child: const Text('Retry'),
                 ),
-                if (_normalizedUrl.isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  OutlinedButton(
-                    onPressed: () => _startWebViewVideo(_normalizedUrl),
-                    style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white24)),
-                    child: const Text('WebView'),
-                  ),
-                ],
                 if (_normalizedUrl.isNotEmpty) ...[
                   const SizedBox(width: 8),
                   OutlinedButton(
