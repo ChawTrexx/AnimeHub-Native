@@ -12,7 +12,7 @@ import '../services/grouping.dart';
 class VideoPlayerView extends StatefulWidget {
   final String rawUrl;
   final int videoId;
-  final bool isPip;                 // ✅ PiP mode flag
+  final bool isPip;
   final List<String> availableLangs;
   final String? selectedLang;
   final void Function(String lang)? onSelectLang;
@@ -67,6 +67,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   int _speedIdx = 0;
   static const List<double> _speedList = [1, 1.25, 1.5, 1.75, 2, 0.75];
   bool _muted = false;
+  bool _autoPipEnabled = false; // ✅ auto PiP state
 
   bool _dragging = false;
   double _dragFraction = 0;
@@ -101,12 +102,45 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   }
 
   void _disposeMedia() {
+    _setAutoPip(false);
     _controller?.removeListener(_onVideoTick);
     _controller?.dispose();
     _controller = null;
     _webController = null;
     _hideTimer?.cancel();
     _saveTimer?.cancel();
+  }
+
+  Rational _playerRational() {
+    final c = _controller;
+    final ar = (c != null && c.value.isInitialized) ? c.value.aspectRatio : 16 / 9;
+    if (ar.isFinite && ar > 0.3 && ar < 4.0) {
+      return Rational((ar * 100).round(), 100);
+    }
+    return const Rational(16, 9);
+  }
+
+  // ✅ Auto PiP on minimize (Home / switch app)
+  Future<void> _setAutoPip(bool enable) async {
+    if (_useWebView) return; // WebView / iframe me native PiP support nahi
+    try {
+      if (enable) {
+        if (_autoPipEnabled) return;
+        final avail = await _floating.isPipAvailable;
+        if (!avail) return;
+        await _floating.enable(
+          PipOnUserLeaveHint(),
+          aspectRatio: _playerRational(),
+        );
+        _autoPipEnabled = true;
+      } else {
+        if (!_autoPipEnabled) return;
+        await _floating.disable();
+        _autoPipEnabled = false;
+      }
+    } catch (e) {
+      debugPrint('Auto PiP config error: $e');
+    }
   }
 
   String _normalizeUrl(String input) {
@@ -320,6 +354,7 @@ $content
         await c.setVolume(1);
         await c.play();
         _update(() => _muted = false);
+        await _setAutoPip(true); // ✅ play hote hi auto-PiP arm
       } catch (_) {
         try {
           await c.setVolume(0);
@@ -329,6 +364,7 @@ $content
             _showUnmuteChip = true;
             _muted = true;
           });
+          await _setAutoPip(true);
         } catch (_) {
           _update(() {
             _showBigPlay = true;
@@ -368,6 +404,7 @@ $content
 
   void _fallbackToWebView(String reason) {
     debugPrint('Fallback to WebView: $reason');
+    _setAutoPip(false);
     if (_normalizedUrl.isNotEmpty) {
       _startWebViewUrl(_normalizedUrl);
     } else if (_iframeHtml.isNotEmpty) {
@@ -409,12 +446,14 @@ $content
           _showBigPlay = false;
         });
         _scheduleHide();
+        _setAutoPip(true); // ✅ resume/play par auto PiP on
       } else if (_isPlaying && !val.isPlaying) {
         _update(() {
           _isPlaying = false;
           if (!val.isCompleted && val.isInitialized) _showBigPlay = true;
         });
         _hideTimer?.cancel();
+        _setAutoPip(false); // ✅ pause par auto PiP off
       }
     }
 
@@ -430,6 +469,7 @@ $content
         pos >= dur &&
         dur > Duration.zero) {
       _clearPosition();
+      _setAutoPip(false);
       widget.onEnded?.call();
     }
   }
@@ -474,9 +514,11 @@ $content
     if (c == null) return;
     if (c.value.isPlaying) {
       c.pause();
+      _setAutoPip(false);
     } else {
       if (_mutedFallback) _unmute();
       c.play();
+      _setAutoPip(true);
     }
     _showControlsTemporarily();
   }
@@ -525,7 +567,7 @@ $content
     });
   }
 
-  // ===================== ✅ PIP ENTER =====================
+  // ===================== ✅ MANUAL PIP BUTTON =====================
   Future<void> _enterPip() async {
     final c = _controller;
     if (c == null || !c.value.isInitialized) {
@@ -542,12 +584,11 @@ $content
         return;
       }
 
-      final ar = c.value.aspectRatio;
-      final rational = (ar.isFinite && ar > 0.3 && ar < 4.0)
-          ? Rational((ar * 100).round(), 100)
-          : const Rational(16, 9);
-
-      await _floating.enable(ImmediatePiP(), aspectRatio: rational);
+      _autoPipEnabled = false;
+      await _floating.enable(
+        ImmediatePiP(),
+        aspectRatio: _playerRational(),
+      );
     } catch (e) {
       debugPrint('PiP enter error: $e');
       _showToast('Could not enter PiP mode');
@@ -684,6 +725,7 @@ $content
 
   @override
   void dispose() {
+    _setAutoPip(false);
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     if (_fsOverlay != null) {
@@ -706,7 +748,6 @@ $content
   }
 
   Widget _buildPlayerCore({required bool isFullscreen}) {
-    // ✅ PiP mode: sirf video dikhao, koi controls/overlay nahi
     if (widget.isPip) {
       return Container(
         color: Colors.black,
@@ -783,6 +824,7 @@ $content
                   _update(() => _showBigPlay = false);
                   if (_mutedFallback) _unmute();
                   _controller?.play();
+                  _setAutoPip(true);
                 },
                 child: Container(
                   color: Colors.black.withOpacity(0.35),
@@ -1090,7 +1132,6 @@ $content
                 ),
               ),
               const SizedBox(width: 4),
-              // ✅ PiP button
               _iconBtn(Icons.picture_in_picture_alt, _enterPip),
               _iconBtn(
                 _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
