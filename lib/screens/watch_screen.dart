@@ -145,7 +145,8 @@ class _WatchScreenState extends State<WatchScreen> {
         _languageGroups = groups;
         _availableLangs = explicitLangs;
         _selectedLang = selected;
-        _visibleEpisodes = groups[selected] ?? _sortEpisodes(episodes);
+        // ✅ Fixed: use _sorted(...) instead of _sortEpisodes(...)
+        _visibleEpisodes = _sorted(groups[selected] ?? episodes);
         _loading = false;
       });
 
@@ -364,8 +365,9 @@ class _WatchScreenState extends State<WatchScreen> {
     }
 
     final epNum = _current!.episodeNumber ?? 1;
-    final seriesName =
-        _current!.seriesTitle.isNotEmpty ? _current!.seriesTitle : _current!.title;
+    final seriesName = _current!.seriesTitle.isNotEmpty
+        ? _current!.seriesTitle
+        : _current!.title;
 
     return Scaffold(
       backgroundColor: const Color(0xFF0b0c10),
@@ -384,8 +386,7 @@ class _WatchScreenState extends State<WatchScreen> {
               children: [
                 TextSpan(text: 'Anime', style: TextStyle(color: Colors.white)),
                 TextSpan(
-                    text: 'Hub',
-                    style: TextStyle(color: Color(0xFFf5b041))),
+                    text: 'Hub', style: TextStyle(color: Color(0xFFf5b041))),
               ],
             ),
           ),
@@ -622,7 +623,8 @@ class _WatchScreenState extends State<WatchScreen> {
               : const Color(0xE61a1d26),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color: accent ? const Color(0x59f5b041) : Colors.white.withOpacity(0.08),
+            color:
+                accent ? const Color(0x59f5b041) : Colors.white.withOpacity(0.08),
           ),
         ),
         child: Row(
@@ -727,7 +729,6 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Widget _buildEpisodesSection() {
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 0),
       decoration: BoxDecoration(
         gradient: const LinearGradient(
           begin: Alignment.topCenter,
@@ -883,7 +884,8 @@ class _WatchScreenState extends State<WatchScreen> {
                       childAspectRatio: 1,
                     ),
                     itemCount: _visibleEpisodes.length,
-                    itemBuilder: (ctx, i) => _episodeGridButton(_visibleEpisodes[i], i),
+                    itemBuilder: (ctx, i) =>
+                        _episodeGridButton(_visibleEpisodes[i], i),
                   ),
           ),
         ],
@@ -904,7 +906,9 @@ class _WatchScreenState extends State<WatchScreen> {
           color: active ? const Color(0xFFf5b041) : const Color(0xFF1a1d26),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: active ? const Color(0xFFf5b041) : Colors.white.withOpacity(0.05),
+            color: active
+                ? const Color(0xFFf5b041)
+                : Colors.white.withOpacity(0.05),
           ),
           boxShadow: active
               ? [
@@ -942,7 +946,9 @@ class _WatchScreenState extends State<WatchScreen> {
             color: active ? const Color(0x26f5b041) : const Color(0xFF1a1d26),
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: active ? const Color(0x80f5b041) : Colors.white.withOpacity(0.05),
+              color: active
+                  ? const Color(0x80f5b041)
+                  : Colors.white.withOpacity(0.05),
             ),
           ),
           child: Row(
