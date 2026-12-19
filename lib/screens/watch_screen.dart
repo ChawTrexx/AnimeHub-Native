@@ -1,8 +1,13 @@
+import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../models/video.dart';
 import '../services/api.dart';
 import '../services/grouping.dart';
 import '../services/watchlist_service.dart';
+import '../widgets/fast_thumb.dart';
 import '../widgets/video_player_view.dart';
 
 class WatchScreen extends StatefulWidget {
@@ -13,43 +18,91 @@ class WatchScreen extends StatefulWidget {
   State<WatchScreen> createState() => _WatchScreenState();
 }
 
+class _RecSeries {
+  final String name;
+  final List<Video> episodes;
+  final int totalViews;
+
+  _RecSeries(this.name, this.episodes, this.totalViews);
+
+  Video get firstEpisode {
+    for (final e in episodes) {
+      if ((e.episodeNumber ?? 0) == 1) return e;
+    }
+    return episodes.first;
+  }
+
+  Video get secondEpisode {
+    for (final e in episodes) {
+      if ((e.episodeNumber ?? 0) == 2) return e;
+    }
+    return episodes.length > 1 ? episodes[1] : episodes.first;
+  }
+}
+
 class _WatchScreenState extends State<WatchScreen> {
+  late int _currentVideoId = widget.videoId;
   Video? _current;
   List<Video> _allSeriesEpisodes = [];
-  List<Video> _visibleEpisodes = [];
-  String? _selectedLang;
+  Map<String, List<Video>> _languageGroups = {};
   List<String> _availableLangs = [];
+  String? _selectedLang;
+  List<Video> _visibleEpisodes = [];
+  int _viewsCount = 0;
+
   bool _loading = true;
   bool _showEpisodeNames = false;
+  bool _mobileMenuOpen = false;
+  bool _commentsOpen = false;
+  bool _commentsLoaded = false;
+  bool _commentsLoading = false;
+  List<Map<String, dynamic>> _comments = [];
+  final TextEditingController _commentController = TextEditingController();
+  String _userName = 'Guest';
+
+  List<_RecSeries> _recommended = [];
+  bool _recommendedLoading = true;
+
+  double _playerAR = 16 / 9;
 
   @override
   void initState() {
     super.initState();
+    _initUserName();
     _load();
+  }
+
+  @override
+  void dispose() {
+    _commentController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _initUserName() async {
+    final prefs = await SharedPreferences.getInstance();
+    var name = prefs.getString('userName');
+    if (name == null || name.trim().isEmpty) {
+      name = 'User${1000 + Random().nextInt(9000)}';
+      await prefs.setString('userName', name);
+    }
+    if (mounted) setState(() => _userName = name!);
   }
 
   Future<void> _load() async {
     try {
-      final current = await Api.fetchVideoById(widget.videoId);
+      final current = await Api.fetchVideoById(_currentVideoId);
       if (current == null) {
         if (mounted) setState(() => _loading = false);
         return;
       }
 
-      // ✅ Watched history me save karo
       await WatchlistService.saveWatchedToLocal(current);
+      Api.incrementViews(current.id);
 
       final baseTitle = Grouping.getBaseTitle(current);
       var episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
+      if (episodes.isEmpty) episodes = [current];
 
-      if (episodes.isEmpty) {
-        final all = await Api.fetchAllVideos();
-        final key = Grouping.makeGroupKey(current.seriesTitle);
-        episodes =
-            all.where((v) => Grouping.makeGroupKey(v.seriesTitle) == key).toList();
-      }
-
-      // Strict filter: same base title hi rakho
       if (baseTitle.isNotEmpty && episodes.isNotEmpty) {
         final btLower = baseTitle.toLowerCase();
         final strict = episodes
@@ -58,101 +111,95 @@ class _WatchScreenState extends State<WatchScreen> {
         if (strict.isNotEmpty) episodes = strict;
       }
 
-      // Current video list me ensure karo
       if (!episodes.any((e) => e.id == current.id)) {
         episodes.insert(0, current);
       }
 
-      final Map<String, List<Video>> byLang = {};
+      final groups = <String, List<Video>>{};
       for (final v in episodes) {
         final lang = Grouping.detectLanguage(v);
-        byLang.putIfAbsent(lang, () => []).add(v);
+        groups.putIfAbsent(lang, () => []).add(v);
       }
+      groups.forEach((k, list) => list.sort(_sortEpisodes));
+
+      final explicitLangs = groups.keys
+          .where((k) => k != 'default' && (groups[k]?.isNotEmpty ?? false))
+          .toList()
+        ..sort();
 
       final currentLang = Grouping.detectLanguage(current);
-      final selected = byLang.containsKey(currentLang)
-          ? currentLang
-          : (byLang.containsKey('default')
-              ? 'default'
-              : byLang.keys.first);
+      String selected;
+      if (groups.containsKey(currentLang)) {
+        selected = currentLang;
+      } else if (groups.containsKey('default')) {
+        selected = 'default';
+      } else {
+        selected = groups.keys.isNotEmpty ? groups.keys.first : 'default';
+      }
 
       if (!mounted) return;
       setState(() {
         _current = current;
+        _viewsCount = current.views + 1;
         _allSeriesEpisodes = episodes;
-        _availableLangs = byLang.keys.toList()..sort();
+        _languageGroups = groups;
+        _availableLangs = explicitLangs;
         _selectedLang = selected;
-        _visibleEpisodes = _sortEpisodes(byLang[selected] ?? episodes);
+        _visibleEpisodes = groups[selected] ?? _sortEpisodes(episodes);
         _loading = false;
       });
 
-      // Views increment (fire & forget)
-      Api.incrementViews(current.id);
+      _loadCommentsBackground();
+      Future.delayed(const Duration(milliseconds: 400), _loadRecommended);
     } catch (e) {
-      debugPrint('WatchScreen load error: $e');
+      debugPrint('Watch load error: $e');
       if (mounted) setState(() => _loading = false);
     }
   }
 
-  List<Video> _sortEpisodes(List<Video> list) {
-    final sorted = [...list]..sort((a, b) {
-        final da = a.episodeNumber ?? 999999;
-        final db = b.episodeNumber ?? 999999;
-        return da.compareTo(db);
-      });
-    return sorted;
+  int _sortEpisodes(Video a, Video b) {
+    final da = a.episodeNumber ?? 999999;
+    final db = b.episodeNumber ?? 999999;
+    if (da != db) return da.compareTo(db);
+    return (a.createdAt?.millisecondsSinceEpoch ?? 0)
+        .compareTo(b.createdAt?.millisecondsSinceEpoch ?? 0);
   }
 
-  String _langLabel(String lang) {
-    switch (lang) {
-      case 'hindi':
-        return 'Hindi Dub';
-      case 'english':
-        return 'English Dub';
-      case 'sub':
-        return 'Subbed';
-      case 'default':
-        return 'Default';
-      default:
-        return lang;
-    }
-  }
+  List<Video> _sorted(List<Video> list) => [...list]..sort(_sortEpisodes);
 
   void _changeLang(String lang) {
-    final matching = _allSeriesEpisodes
-        .where((v) => Grouping.detectLanguage(v) == lang)
-        .toList();
-    final sorted = _sortEpisodes(matching);
-    if (sorted.isEmpty) return;
+    if (lang == _selectedLang) return;
+    final group = _sorted(_languageGroups[lang] ?? []);
+    if (group.isEmpty) return;
 
-    final currentEp = _current?.episodeNumber;
+    final curEpNum = _current?.episodeNumber ?? 1;
     Video? target;
-    if (currentEp != null) {
-      for (final v in sorted) {
-        if (v.episodeNumber == currentEp) {
-          target = v;
-          break;
-        }
+    for (final e in group) {
+      if ((e.episodeNumber ?? 0) == curEpNum) {
+        target = e;
+        break;
       }
     }
-    target ??= sorted.first;
+    target ??= group.first;
 
-    // ✅ Naya episode watched me save karo
-    WatchlistService.saveWatchedToLocal(target);
-    Api.incrementViews(target.id);
-
-    setState(() {
-      _selectedLang = lang;
-      _current = target;
-      _visibleEpisodes = sorted;
-    });
+    _playEpisode(target, newLang: lang);
   }
 
-  void _playEpisode(Video v) {
-    // ✅ Episode switch par watched save karo
+  void _playEpisode(Video v, {String? newLang}) {
     WatchlistService.saveWatchedToLocal(v);
     Api.incrementViews(v.id);
-    setState(() => _current = v);
+    setState(() {
+      _current = v;
+      _currentVideoId = v.id;
+      _viewsCount = v.views + 1;
+      if (newLang != null) _selectedLang = newLang;
+      final lang = newLang ?? _selectedLang;
+      _visibleEpisodes = _sorted(_languageGroups[lang] ?? [v]);
+      _comments = [];
+      _commentsLoaded = false;
+      _commentsOpen = false;
+    });
+    _loadCommentsBackground();
   }
 
   int get _currentIndex {
@@ -172,293 +219,343 @@ class _WatchScreenState extends State<WatchScreen> {
     }
   }
 
+  Future<void> _loadCommentsBackground() async {
+    if (_commentsLoaded || _commentsLoading) return;
+    _commentsLoading = true;
+    final id = _current?.id;
+    if (id == null) {
+      _commentsLoading = false;
+      return;
+    }
+    final list = await Api.fetchComments(id);
+    if (!mounted) return;
+    if (_current?.id == id) {
+      setState(() {
+        _comments = list;
+        _commentsLoaded = true;
+        _commentsLoading = false;
+      });
+    } else {
+      _commentsLoading = false;
+    }
+  }
+
+  Future<void> _reloadComments() async {
+    final id = _current?.id;
+    if (id == null) return;
+    setState(() => _commentsLoading = true);
+    final list = await Api.fetchComments(id);
+    if (!mounted) return;
+    setState(() {
+      _comments = list;
+      _commentsLoading = false;
+      _commentsLoaded = true;
+    });
+  }
+
+  Future<void> _postComment() async {
+    final text = _commentController.text.trim();
+    final id = _current?.id;
+    if (text.isEmpty || id == null) return;
+    final ok = await Api.postComment(id, _userName, text);
+    if (!mounted) return;
+    if (ok) {
+      _commentController.clear();
+      await _reloadComments();
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Error posting comment!')),
+      );
+    }
+  }
+
+  Future<void> _loadRecommended() async {
+    if (!mounted) return;
+    final data = await Api.fetchRecommendedVideos();
+    final currentBase = _current != null
+        ? Grouping.getBaseTitle(_current!).toLowerCase()
+        : '';
+
+    final groups = <String, List<Video>>{};
+    for (final v in data) {
+      final base = Grouping.getBaseTitle(v);
+      if (base.isEmpty) continue;
+      if (currentBase.isNotEmpty && base.toLowerCase() == currentBase) continue;
+      groups.putIfAbsent(base, () => []).add(v);
+    }
+
+    final list = groups.entries.map((e) {
+      final eps = _sorted(e.value);
+      final views = eps.fold<int>(0, (s, v) => s + v.views);
+      return _RecSeries(e.key, eps, views);
+    }).toList()
+      ..sort((a, b) => b.totalViews.compareTo(a.totalViews));
+
+    if (!mounted) return;
+    setState(() {
+      _recommended = list.take(10).toList();
+      _recommendedLoading = false;
+    });
+  }
+
+  Future<void> _editName() async {
+    final ctrl = TextEditingController(text: _userName);
+    final result = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF141923),
+        title: const Text('Display Name', style: TextStyle(fontSize: 16)),
+        content: TextField(
+          controller: ctrl,
+          maxLength: 24,
+          style: const TextStyle(color: Colors.white),
+          decoration: const InputDecoration(
+            hintText: 'Enter your name',
+            hintStyle: TextStyle(color: Color(0xFF71717a)),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text.trim()),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (result != null && result.isNotEmpty) {
+      final clean = result.length > 24 ? result.substring(0, 24) : result;
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('userName', clean);
+      if (mounted) setState(() => _userName = clean);
+    }
+  }
+
+  Future<void> _shareLink() async {
+    final title = _current?.seriesTitle ?? 'AnimeHub';
+    final ep = _current?.episodeNumber ?? 1;
+    try {
+      await Share.share('Watch $title — Episode $ep on AnimeHub');
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
       return const Scaffold(
-        backgroundColor: Color(0xFF0c0f16),
-        body: Center(child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
+        backgroundColor: Color(0xFF0b0c10),
+        body: Center(
+          child: CircularProgressIndicator(color: Color(0xFFf5b041)),
+        ),
       );
     }
 
     if (_current == null) {
       return Scaffold(
-        backgroundColor: const Color(0xFF0c0f16),
-        appBar: AppBar(backgroundColor: const Color(0xF209090b)),
+        backgroundColor: const Color(0xFF0b0c10),
+        appBar: AppBar(backgroundColor: const Color(0xE60b0c10)),
         body: const Center(
           child: Text('Episode not found', style: TextStyle(color: Colors.white)),
         ),
       );
     }
 
+    final epNum = _current!.episodeNumber ?? 1;
+    final seriesName =
+        _current!.seriesTitle.isNotEmpty ? _current!.seriesTitle : _current!.title;
+
     return Scaffold(
-      backgroundColor: const Color(0xFF0c0f16),
+      backgroundColor: const Color(0xFF0b0c10),
       appBar: AppBar(
-        backgroundColor: const Color(0xF209090b),
+        backgroundColor: const Color(0xE60b0c10),
+        surfaceTintColor: Colors.transparent,
         elevation: 0,
-        title: const Text.rich(
-          TextSpan(
-            style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
-            children: [
-              TextSpan(text: 'Anime', style: TextStyle(color: Colors.white)),
-              TextSpan(text: 'Hub', style: TextStyle(color: Color(0xFFf4b41a))),
-            ],
+        automaticallyImplyLeading: false,
+        titleSpacing: 16,
+        title: GestureDetector(
+          onTap: () => Navigator.of(context).pop(),
+          child: const Text.rich(
+            TextSpan(
+              style: TextStyle(
+                  fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: -0.4),
+              children: [
+                TextSpan(text: 'Anime', style: TextStyle(color: Colors.white)),
+                TextSpan(
+                    text: 'Hub',
+                    style: TextStyle(color: Color(0xFFf5b041))),
+              ],
+            ),
           ),
         ),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.menu, color: Color(0xFFe4e4e7)),
+            onPressed: () => setState(() => _mobileMenuOpen = !_mobileMenuOpen),
+          ),
+          const SizedBox(width: 6),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(1),
+          child: Container(height: 1, color: Colors.white.withOpacity(0.08)),
+        ),
       ),
-      body: ListView(
+      body: Column(
         children: [
-          // Player
-          AspectRatio(
-            aspectRatio: 16 / 9,
-            child: Container(
-              color: Colors.black,
-              child: (_current!.videoUrl != null &&
-                      _current!.videoUrl!.trim().isNotEmpty)
-                  ? VideoPlayerView(
-                      key: ValueKey(_current!.id),
-                      rawUrl: _current!.videoUrl!,
-                      videoId: _current!.id,
-                      onEnded: _nextEpisode,
-                      onNext: _nextEpisode,
-                    )
-                  : const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(16),
-                        child: Text(
-                          'Is episode ka video link missing hai (video_link empty)',
-                          style: TextStyle(color: Colors.white70, fontSize: 13),
-                          textAlign: TextAlign.center,
-                        ),
-                      ),
-                    ),
-            ),
-          ),
-
-          // Language switcher
-          if (_availableLangs.length >= 2)
-            Container(
-              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-              color: const Color(0xFF141923),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: _availableLangs.map((lang) {
-                  final active = lang == _selectedLang;
-                  return GestureDetector(
-                    onTap: () => _changeLang(lang),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 6),
-                      decoration: BoxDecoration(
-                        color: active
-                            ? const Color(0xFFf4b41a)
-                            : const Color(0xFF1c2230),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(
-                          color: active
-                              ? const Color(0xFFf4b41a)
-                              : Colors.white12,
-                        ),
-                      ),
-                      child: Text(
-                        _langLabel(lang),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: active
-                              ? const Color(0xFF0c0f16)
-                              : Colors.white,
-                        ),
-                      ),
-                    ),
-                  );
-                }).toList(),
-              ),
-            ),
-
-          // Header
-          Container(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            decoration: const BoxDecoration(
-              color: Color(0xFF141923),
-              border: Border(bottom: BorderSide(color: Colors.white10)),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          if (_mobileMenuOpen) _buildMobileMenuBar(),
+          Expanded(
+            child: ListView(
+              padding: EdgeInsets.zero,
               children: [
-                Row(
-                  children: [
-                    Container(
-                      width: 6,
-                      height: 6,
-                      decoration: const BoxDecoration(
-                        color: Color(0xFFf4b41a),
-                        shape: BoxShape.circle,
-                      ),
+                // Player Stage
+                Container(
+                  decoration: const BoxDecoration(
+                    color: Colors.black,
+                    border: Border(
+                      top: BorderSide(color: Color(0xFF3c3c3c), width: 2),
+                      bottom: BorderSide(color: Color(0xFF3c3c3c), width: 2),
                     ),
-                    const SizedBox(width: 6),
-                    const Text(
-                      'NOW STREAMING',
-                      style: TextStyle(
-                        fontSize: 10,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFFf4b41a),
-                        letterSpacing: 1.5,
-                      ),
+                  ),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxHeight: MediaQuery.of(context).size.height * 0.79,
                     ),
-                    const Spacer(),
-                    if (_current!.episodeNumber != null)
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: const Color(0x26f4b41a),
-                          borderRadius: BorderRadius.circular(4),
-                          border: Border.all(color: const Color(0x59f4b41a)),
-                        ),
-                        child: Text(
-                          'EP ${_current!.episodeNumber}',
-                          style: const TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w800,
-                            color: Color(0xFFf4b41a),
-                            letterSpacing: 1,
-                          ),
+                    child: Center(
+                      child: AspectRatio(
+                        aspectRatio: _playerAR,
+                        child: VideoPlayerView(
+                          key: ValueKey(_current!.id),
+                          rawUrl: _current!.videoUrl ?? '',
+                          videoId: _current!.id,
+                          availableLangs: _availableLangs,
+                          selectedLang: _selectedLang,
+                          onSelectLang: _changeLang,
+                          onNext: _nextEpisode,
+                          onEnded: _nextEpisode,
+                          onAspectRatio: (ar) {
+                            if (mounted && (ar - _playerAR).abs() > 0.02) {
+                              setState(() => _playerAR = ar);
+                            }
+                          },
                         ),
                       ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  _current!.seriesTitle,
-                  style: const TextStyle(
-                    fontSize: 18,
-                    fontWeight: FontWeight.w800,
-                    color: Color(0xFFe4e4e7),
+                    ),
                   ),
                 ),
-              ],
-            ),
-          ),
 
-          // Prev/Next
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-            child: Row(
-              children: [
-                Expanded(
-                  child: _navBtn(
-                    label: '‹ Previous',
-                    onTap: _currentIndex > 0 ? _prevEpisode : null,
+                // Series Header
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF13151b),
+                    border: Border(
+                      bottom: BorderSide(color: Colors.white.withOpacity(0.08)),
+                    ),
                   ),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: _navBtn(
-                    label: 'Next ›',
-                    onTap: _currentIndex >= 0 &&
-                            _currentIndex < _visibleEpisodes.length - 1
-                        ? _nextEpisode
-                        : null,
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Episodes Section
-          Container(
-            margin: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                colors: [Color(0xFF141923), Color(0xFF10131a)],
-              ),
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: Colors.white10),
-            ),
-            child: Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Row(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Container(
-                        width: 4,
-                        height: 16,
-                        decoration: BoxDecoration(
-                          color: const Color(0xFFf4b41a),
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      const Text(
-                        'Episodes',
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w800,
-                          color: Colors.white,
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
-                        decoration: BoxDecoration(
-                          color: Colors.white10,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          '${_visibleEpisodes.length} aired',
-                          style: const TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.w600,
-                            color: Colors.white70,
-                          ),
-                        ),
-                      ),
-                      const Spacer(),
-                      GestureDetector(
-                        onTap: () => setState(
-                            () => _showEpisodeNames = !_showEpisodeNames),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 10, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: const Color(0xFF1c2230),
-                            borderRadius: BorderRadius.circular(8),
-                            border: Border.all(color: Colors.white12),
-                          ),
-                          child: Text(
-                            _showEpisodeNames ? 'Grid' : 'Names',
-                            style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white,
+                      Row(
+                        children: [
+                          Container(
+                            width: 6,
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFf5b041),
+                              shape: BoxShape.circle,
+                              boxShadow: [
+                                BoxShadow(
+                                  color: const Color(0xFFf5b041).withOpacity(0.8),
+                                  blurRadius: 8,
+                                )
+                              ],
                             ),
                           ),
+                          const SizedBox(width: 6),
+                          const Expanded(
+                            child: Text(
+                              'NOW STREAMING',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w700,
+                                color: Color(0xE6f5b041),
+                                letterSpacing: 1.5,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0x26f5b041),
+                              borderRadius: BorderRadius.circular(4),
+                              border: Border.all(color: const Color(0x59f5b041)),
+                            ),
+                            child: Text(
+                              'EP $epNum',
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: Color(0xFFf5b041),
+                                letterSpacing: 1,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        seriesName,
+                        style: const TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w800,
+                          color: Color(0xFFe4e4e7),
+                          height: 1.25,
                         ),
                       ),
                     ],
                   ),
                 ),
-                const Divider(height: 1, color: Colors.white10),
+
+                // Prev / Next
                 Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: _showEpisodeNames
-                      ? Column(
-                          children: _visibleEpisodes
-                              .map((ep) => _episodeNameRow(ep))
-                              .toList(),
-                        )
-                      : Wrap(
-                          spacing: 10,
-                          runSpacing: 10,
-                          children: _visibleEpisodes
-                              .map((ep) => _episodeGridButton(ep))
-                              .toList(),
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: _prevNextBtn(
+                          label: 'Previous',
+                          icon: '‹',
+                          iconLeft: true,
+                          enabled: _currentIndex > 0,
+                          onTap: _prevEpisode,
                         ),
+                      ),
+                      const SizedBox(width: 12),
+                      Expanded(
+                        child: _prevNextBtn(
+                          label: 'Next',
+                          icon: '›',
+                          iconLeft: false,
+                          enabled: _currentIndex >= 0 &&
+                              _currentIndex < _visibleEpisodes.length - 1,
+                          onTap: _nextEpisode,
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
+
+                const SizedBox(height: 8),
+                _buildEpisodesSection(),
+                const SizedBox(height: 12),
+                _buildCommentsSection(),
+                const SizedBox(height: 12),
+                _buildRecommendedSection(),
+                const SizedBox(height: 24),
               ],
             ),
           ),
@@ -467,97 +564,407 @@ class _WatchScreenState extends State<WatchScreen> {
     );
   }
 
-  Widget _navBtn({required String label, VoidCallback? onTap}) {
-    final disabled = onTap == null;
-    return Opacity(
-      opacity: disabled ? 0.35 : 1,
-      child: GestureDetector(
-        onTap: onTap,
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF1c2230), Color(0xFF141923)],
-            ),
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: Colors.white12),
+  Widget _buildMobileMenuBar() {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF13151b), Color(0xF20b0c10)],
+        ),
+        border: Border(
+          top: BorderSide(color: Colors.white.withOpacity(0.08)),
+        ),
+      ),
+      child: Wrap(
+        spacing: 10,
+        runSpacing: 10,
+        children: [
+          _menuChip(
+            icon: Icons.home_outlined,
+            label: 'Home',
+            onTap: () => Navigator.of(context).pop(),
           ),
-          child: Text(
-            label,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w700,
-              color: Colors.white,
+          _menuChip(
+            icon: Icons.group_outlined,
+            label: 'Community',
+            onTap: () => launchUrl(
+              Uri.parse('https://t.me/animehub_next'),
+              mode: LaunchMode.externalApplication,
             ),
+          ),
+          _menuChip(
+            icon: Icons.share_outlined,
+            label: 'Share Link',
+            accent: true,
+            onTap: _shareLink,
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _menuChip({
+    required IconData icon,
+    required String label,
+    required VoidCallback onTap,
+    bool accent = false,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          color: accent
+              ? const Color(0x26f5b041)
+              : const Color(0xE61a1d26),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: accent ? const Color(0x59f5b041) : Colors.white.withOpacity(0.08),
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: const Color(0xFFf5b041)),
+            const SizedBox(width: 6),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w600,
+                color: accent ? const Color(0xFFf5b041) : const Color(0xFFe4e4e7),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _prevNextBtn({
+    required String label,
+    required String icon,
+    required bool iconLeft,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    final content = [
+      if (iconLeft)
+        Container(
+          width: 20,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: const Color(0x26f5b041),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(icon,
+              style: const TextStyle(
+                  color: Color(0xFFf5b041),
+                  fontWeight: FontWeight.w900,
+                  fontSize: 14,
+                  height: 1)),
+        ),
+      if (iconLeft) const SizedBox(width: 10),
+      Text(
+        label,
+        style: const TextStyle(
+          fontSize: 13.5,
+          fontWeight: FontWeight.w700,
+          color: Color(0xFFe4e4e7),
+          letterSpacing: 0.3,
+        ),
+      ),
+      if (!iconLeft) const SizedBox(width: 10),
+      if (!iconLeft)
+        Container(
+          width: 20,
+          height: 20,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: const Color(0x26f5b041),
+            borderRadius: BorderRadius.circular(6),
+          ),
+          child: Text(icon,
+              style: const TextStyle(
+                  color: Color(0xFFf5b041),
+                  fontWeight: FontWeight.w900,
+                  fontSize: 14,
+                  height: 1)),
+        ),
+    ];
+
+    return Opacity(
+      opacity: enabled ? 1 : 0.35,
+      child: GestureDetector(
+        onTap: enabled ? onTap : null,
+        child: Container(
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            gradient: const LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [Color(0xFF1a1d26), Color(0xFF13151b)],
+            ),
+            border: Border.all(color: Colors.white.withOpacity(0.09)),
+            boxShadow: const [
+              BoxShadow(
+                  color: Colors.black38, blurRadius: 12, offset: Offset(0, 4))
+            ],
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: content,
           ),
         ),
       ),
     );
   }
 
-  Widget _episodeGridButton(Video ep) {
+  Widget _buildEpisodesSection() {
+    return Container(
+      margin: const EdgeInsets.symmetric(horizontal: 0),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF13151b), Color(0xF213151b), Color(0xE60b0c10)],
+        ),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: const [
+          BoxShadow(
+              color: Colors.black54, blurRadius: 24, offset: Offset(0, 8))
+        ],
+      ),
+      child: Column(
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 13),
+            decoration: BoxDecoration(
+              color: Colors.white.withOpacity(0.015),
+              border: Border(
+                bottom: BorderSide(color: Colors.white.withOpacity(0.07)),
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 6,
+                  height: 16,
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFf5b041),
+                    borderRadius: BorderRadius.circular(99),
+                    boxShadow: [
+                      BoxShadow(
+                        color: const Color(0xFFf5b041).withOpacity(0.5),
+                        blurRadius: 8,
+                      )
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const Text(
+                  'Episodes',
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withOpacity(0.04),
+                    borderRadius: BorderRadius.circular(6),
+                    border: Border.all(color: Colors.white.withOpacity(0.06)),
+                  ),
+                  child: Text(
+                    '${_visibleEpisodes.length} aired',
+                    style: const TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFFd1d5db),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Container(
+                  height: 28,
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(8),
+                    gradient: const LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.bottomCenter,
+                      colors: [Color(0xFF1a1d26), Color(0xFF13151b)],
+                    ),
+                    border: Border.all(color: Colors.white.withOpacity(0.08)),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(Icons.visibility_outlined,
+                          size: 14, color: Color(0xFFf5b041)),
+                      const SizedBox(width: 5),
+                      Text(
+                        _fmtViews(_viewsCount),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFFe5e7eb),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Spacer(),
+                GestureDetector(
+                  onTap: () =>
+                      setState(() => _showEpisodeNames = !_showEpisodeNames),
+                  child: Container(
+                    height: 32,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(8),
+                      gradient: const LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Color(0xFF1a1d26), Color(0xFF13151b)],
+                      ),
+                      border: Border.all(color: Colors.white.withOpacity(0.09)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(Icons.grid_view_rounded,
+                            size: 14, color: Color(0xFFf5b041)),
+                        const SizedBox(width: 6),
+                        Text(
+                          _showEpisodeNames ? 'Numbers' : 'Names',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFFe4e4e7),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: _showEpisodeNames
+                ? Column(
+                    children: _visibleEpisodes
+                        .asMap()
+                        .entries
+                        .map((entry) => _episodeNameRow(entry.value, entry.key))
+                        .toList(),
+                  )
+                : GridView.builder(
+                    shrinkWrap: true,
+                    physics: const NeverScrollableScrollPhysics(),
+                    padding: EdgeInsets.zero,
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                      crossAxisCount: 6,
+                      crossAxisSpacing: 10,
+                      mainAxisSpacing: 10,
+                      childAspectRatio: 1,
+                    ),
+                    itemCount: _visibleEpisodes.length,
+                    itemBuilder: (ctx, i) => _episodeGridButton(_visibleEpisodes[i], i),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _episodeGridButton(Video ep, int index) {
     final active = ep.id == _current?.id;
+    final num = ep.episodeNumber ?? (index + 1);
     return GestureDetector(
-      onTap: () => _playEpisode(ep),
+      onTap: () {
+        if (!active) _playEpisode(ep);
+      },
       child: Container(
-        constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
         alignment: Alignment.center,
-        padding: const EdgeInsets.symmetric(horizontal: 10),
         decoration: BoxDecoration(
-          color: active ? const Color(0xFFf4b41a) : const Color(0xFF1c2230),
+          color: active ? const Color(0xFFf5b041) : const Color(0xFF1a1d26),
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: active ? const Color(0xFFf4b41a) : Colors.white12,
+            color: active ? const Color(0xFFf5b041) : Colors.white.withOpacity(0.05),
           ),
+          boxShadow: active
+              ? [
+                  BoxShadow(
+                    color: const Color(0xFFf5b041).withOpacity(0.4),
+                    blurRadius: 14,
+                  )
+                ]
+              : null,
         ),
         child: Text(
-          '${ep.episodeNumber ?? "-"}',
+          '$num',
           style: TextStyle(
-            fontSize: 13,
+            fontSize: 14,
             fontWeight: FontWeight.w800,
-            color: active ? const Color(0xFF0c0f16) : Colors.white,
+            color: active ? const Color(0xFF0a0a0a) : const Color(0xFFe4e4e7),
           ),
         ),
       ),
     );
   }
 
-  Widget _episodeNameRow(Video ep) {
+  Widget _episodeNameRow(Video ep, int index) {
     final active = ep.id == _current?.id;
+    final num = ep.episodeNumber ?? (index + 1);
     return Padding(
       padding: const EdgeInsets.only(bottom: 8),
       child: GestureDetector(
-        onTap: () => _playEpisode(ep),
+        onTap: () {
+          if (!active) _playEpisode(ep);
+        },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
-            color: active ? const Color(0x26f4b41a) : const Color(0xFF1c2230),
+            color: active ? const Color(0x26f5b041) : const Color(0xFF1a1d26),
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
-              color: active ? const Color(0x8Cf4b41a) : Colors.white12,
+              color: active ? const Color(0x80f5b041) : Colors.white.withOpacity(0.05),
             ),
           ),
           child: Row(
             children: [
               Text(
-                'EP ${ep.episodeNumber ?? "-"}',
+                '$num.',
                 style: TextStyle(
                   fontSize: 12,
-                  fontWeight: FontWeight.w800,
-                  color: active ? const Color(0xFFf4b41a) : Colors.white70,
+                  fontWeight: FontWeight.w900,
+                  color: active ? const Color(0xFFf5b041) : Colors.white70,
                 ),
               ),
-              const SizedBox(width: 10),
+              const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  ep.title,
+                  ep.title.isNotEmpty ? ep.title : 'Episode $num',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: active ? Colors.white : Colors.white70,
+                    fontSize: 12.5,
+                    fontWeight: active ? FontWeight.w700 : FontWeight.w500,
+                    color: active ? Colors.white : const Color(0xFFe4e4e7),
                   ),
                 ),
               ),
@@ -566,5 +973,522 @@ class _WatchScreenState extends State<WatchScreen> {
         ),
       ),
     );
+  }
+
+  Widget _buildCommentsSection() {
+    final epNum = _current?.episodeNumber ?? 1;
+    return Container(
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xFF13151b), Color(0xF213151b), Color(0xE60b0c10)],
+        ),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: const [
+          BoxShadow(
+              color: Colors.black54, blurRadius: 24, offset: Offset(0, 8))
+        ],
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 6,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFf5b041),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Icon(Icons.chat_bubble_outline,
+                  size: 16, color: Color(0xFFf5b041)),
+              const SizedBox(width: 6),
+              const Text(
+                'Discussion',
+                style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          GestureDetector(
+            onTap: () {
+              setState(() => _commentsOpen = !_commentsOpen);
+              if (_commentsOpen && !_commentsLoaded) {
+                _reloadComments();
+              }
+            },
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                gradient: const LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [Color(0xFF1a1d26), Color(0xFF13151b)],
+                ),
+                border: Border.all(color: Colors.white.withOpacity(0.08)),
+                boxShadow: const [
+                  BoxShadow(
+                      color: Colors.black38,
+                      blurRadius: 14,
+                      offset: Offset(0, 4))
+                ],
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 24,
+                    height: 24,
+                    decoration: BoxDecoration(
+                      color: const Color(0x1Af5b041),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: const Color(0x40f5b041)),
+                    ),
+                    child: const Icon(Icons.chat_bubble_outline,
+                        size: 13, color: Color(0xFFf5b041)),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Episode $epNum Comments',
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: Color(0xFFf3f4f6),
+                      ),
+                    ),
+                  ),
+                  Container(
+                    constraints:
+                        const BoxConstraints(minWidth: 28, minHeight: 28),
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: const Color(0x26f5b041),
+                      borderRadius: BorderRadius.circular(99),
+                      border: Border.all(color: const Color(0x59f5b041)),
+                    ),
+                    child: Text(
+                      '${_comments.length}',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w800,
+                        color: Color(0xFFf5b041),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  AnimatedRotation(
+                    turns: _commentsOpen ? 0.5 : 0,
+                    duration: const Duration(milliseconds: 200),
+                    child: const Icon(Icons.keyboard_arrow_down,
+                        size: 18, color: Color(0xFF9ca3af)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (_commentsOpen) ...[
+            const SizedBox(height: 12),
+            Container(
+              decoration: BoxDecoration(
+                color: const Color(0xF213151b),
+                borderRadius: BorderRadius.circular(16),
+                border: Border.all(color: Colors.white.withOpacity(0.08)),
+              ),
+              child: Column(
+                children: [
+                  TextField(
+                    controller: _commentController,
+                    maxLength: 500,
+                    minLines: 3,
+                    maxLines: 5,
+                    style: const TextStyle(color: Colors.white, fontSize: 13.5),
+                    decoration: const InputDecoration(
+                      hintText: 'Share your thoughts on this episode...',
+                      hintStyle: TextStyle(color: Color(0xFF6b7280)),
+                      border: InputBorder.none,
+                      counterText: '',
+                      contentPadding: EdgeInsets.all(14),
+                    ),
+                    onChanged: (_) => setState(() {}),
+                  ),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: const Color(0xCC1a1d26),
+                      border: Border(
+                        top: BorderSide(color: Colors.white.withOpacity(0.07)),
+                      ),
+                    ),
+                    child: Row(
+                      children: [
+                        const Text('Posting as',
+                            style: TextStyle(
+                                fontSize: 11, color: Color(0xFF9ca3af))),
+                        const SizedBox(width: 6),
+                        GestureDetector(
+                          onTap: _editName,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: const Color(0x1Af5b041),
+                              borderRadius: BorderRadius.circular(6),
+                              border: Border.all(color: const Color(0x40f5b041)),
+                            ),
+                            child: Text(
+                              _userName,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600,
+                                color: Color(0xFFf5b041),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${_commentController.text.length}/500',
+                          style: const TextStyle(
+                              fontSize: 11, color: Color(0xFF9ca3af)),
+                        ),
+                        const SizedBox(width: 12),
+                        GestureDetector(
+                          onTap: _postComment,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 16, vertical: 7),
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(12),
+                              gradient: const LinearGradient(colors: [
+                                Color(0xFFf5b041),
+                                Color(0xFFfbbf24),
+                              ]),
+                            ),
+                            child: const Text(
+                              'Post',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w900,
+                                color: Colors.black,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              height: 260,
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: const Color(0x661a1d26),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: Colors.white.withOpacity(0.06)),
+              ),
+              child: _commentsLoading
+                  ? const Center(
+                      child: CircularProgressIndicator(
+                          color: Color(0xFFf5b041), strokeWidth: 2))
+                  : _comments.isEmpty
+                      ? const Center(
+                          child: Text(
+                            'No comments yet. Be the first to comment!',
+                            style: TextStyle(
+                                fontSize: 12, color: Color(0xFF6b7280)),
+                          ),
+                        )
+                      : ListView.separated(
+                          itemCount: _comments.length,
+                          separatorBuilder: (_, __) => const SizedBox(height: 10),
+                          itemBuilder: (ctx, i) {
+                            final c = _comments[i];
+                            return Container(
+                              padding: const EdgeInsets.all(12),
+                              decoration: BoxDecoration(
+                                color: const Color(0xE613151b),
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                    color: Colors.white.withOpacity(0.08)),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '${c['user_name'] ?? 'Guest'}',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
+                                      color: Color(0xFFf5b041),
+                                    ),
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    '${c['content'] ?? ''}',
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      color: Color(0xFFe4e4e7),
+                                      height: 1.45,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRecommendedSection() {
+    return Container(
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xD913151b), Color(0xF20b0c10)],
+        ),
+        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      padding: const EdgeInsets.all(16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 6,
+                height: 16,
+                decoration: BoxDecoration(
+                  color: const Color(0xFFf5b041),
+                  borderRadius: BorderRadius.circular(99),
+                ),
+              ),
+              const SizedBox(width: 8),
+              const Expanded(
+                child: Text(
+                  'More Like This',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w800,
+                    color: Colors.white,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                decoration: BoxDecoration(
+                  color: const Color(0x1Af5b041),
+                  borderRadius: BorderRadius.circular(8),
+                  border: Border.all(color: const Color(0x40f5b041)),
+                ),
+                child: const Text(
+                  'Top 10 Most Watched →',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: Color(0xFFf5b041),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          SizedBox(
+            height: 280,
+            child: _recommendedLoading
+                ? ListView.separated(
+                    scrollDirection: Axis.horizontal,
+                    itemCount: 4,
+                    separatorBuilder: (_, __) => const SizedBox(width: 12),
+                    itemBuilder: (_, __) => Container(
+                      width: 155,
+                      decoration: BoxDecoration(
+                        color: const Color(0xFF1a1d26),
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: Colors.white10),
+                      ),
+                    ),
+                  )
+                : _recommended.isEmpty
+                    ? const Center(
+                        child: Text('No recommendations yet.',
+                            style: TextStyle(
+                                fontSize: 12, color: Color(0xFF9ca3af))),
+                      )
+                    : ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        itemCount: _recommended.length,
+                        separatorBuilder: (_, __) => const SizedBox(width: 12),
+                        itemBuilder: (ctx, i) =>
+                            _recommendedCard(_recommended[i], i + 1),
+                      ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _recommendedCard(_RecSeries s, int rank) {
+    final thumb = s.secondEpisode.thumbnail ?? s.firstEpisode.thumbnail ?? '';
+    return GestureDetector(
+      onTap: () {
+        Navigator.of(context).pushReplacement(MaterialPageRoute(
+          builder: (_) => WatchScreen(videoId: s.firstEpisode.id),
+        ));
+      },
+      child: SizedBox(
+        width: 155,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            AspectRatio(
+              aspectRatio: 2 / 3,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    FastThumb(
+                      url: thumb,
+                      memCacheWidth: 280,
+                      freezeGif: true,
+                    ),
+                    Positioned(
+                      top: 8,
+                      left: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.8),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: const Color(0x66f5b041)),
+                        ),
+                        child: Text(
+                          '#$rank',
+                          style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFFf5b041),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: Colors.black.withOpacity(0.8),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: const Text(
+                          'TV',
+                          style: TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                          ),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      bottom: 8,
+                      right: 8,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: const Color(0xE6022c22),
+                          borderRadius: BorderRadius.circular(6),
+                          border: Border.all(color: const Color(0x666ee7b7)),
+                        ),
+                        child: Text(
+                          'EP ${s.episodes.length}',
+                          style: const TextStyle(
+                            fontSize: 10,
+                            fontWeight: FontWeight.w700,
+                            color: Color(0xFF6ee7b7),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              s.name,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 12.5,
+                fontWeight: FontWeight.w700,
+                color: Colors.white,
+                height: 1.25,
+              ),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${s.episodes.length} ep · ${_fmtViews(s.totalViews)} views',
+              style: const TextStyle(fontSize: 11, color: Color(0xFF9ca3af)),
+            ),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                _tag('Popular'),
+                const SizedBox(width: 6),
+                _tag('Series'),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _tag(String text) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+      decoration: BoxDecoration(
+        color: const Color(0xFF13151b),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: Colors.white.withOpacity(0.1)),
+      ),
+      child: Text(
+        text,
+        style: const TextStyle(fontSize: 10, color: Color(0xFF9ca3af)),
+      ),
+    );
+  }
+
+  String _fmtViews(int v) {
+    if (v >= 1000000) return '${(v / 1000000).toStringAsFixed(1)}M';
+    if (v >= 1000) return '${(v / 1000).toStringAsFixed(1)}K';
+    return '$v';
   }
 }
