@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:floating/floating.dart';
@@ -68,6 +69,8 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   static const List<double> _speedList = [1, 1.25, 1.5, 1.75, 2, 0.75];
   bool _muted = false;
   bool _autoPipEnabled = false;
+  bool _webVideoPlaying = false;
+  double _webAspectRatio = 16 / 9;
 
   bool _dragging = false;
   double _dragFraction = 0;
@@ -77,6 +80,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   DateTime _lastSetState = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime? _lastTapTime;
   int _lastTapRegion = -1;
+
+  static const String _ua =
+      'Mozilla/5.0 (Linux; Android 13; Redmi 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
   double get _currentSpeed => _speedList[_speedIdx];
 
@@ -93,6 +99,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       _disposeMedia();
       _init();
     }
+    if (oldWidget.isPip != widget.isPip) {
+      _applyWebViewPipLayout(widget.isPip);
+    }
   }
 
   void _update(VoidCallback fn) {
@@ -107,11 +116,19 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _controller?.dispose();
     _controller = null;
     _webController = null;
+    _webVideoPlaying = false;
     _hideTimer?.cancel();
     _saveTimer?.cancel();
   }
 
   Rational _playerRational() {
+    if (_useWebView) {
+      final ar = _webAspectRatio;
+      if (ar.isFinite && ar > 0.3 && ar < 4.0) {
+        return Rational((ar * 100).round(), 100);
+      }
+      return const Rational(16, 9);
+    }
     final c = _controller;
     final ar = (c != null && c.value.isInitialized) ? c.value.aspectRatio : 16 / 9;
     if (ar.isFinite && ar > 0.3 && ar < 4.0) {
@@ -120,8 +137,8 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     return const Rational(16, 9);
   }
 
+  // ✅ Auto-PiP dono ke liye (Native + WebView)
   Future<void> _setAutoPip(bool enable) async {
-    if (_useWebView) return;
     try {
       if (enable) {
         if (_autoPipEnabled) return;
@@ -141,7 +158,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
-  // ✅ Dropbox direct stream fix + URL normalization
   String _normalizeUrl(String input) {
     final s = input.trim();
     if (s.isEmpty) return '';
@@ -152,7 +168,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
       if (uri.host.contains('dropbox.com')) {
         final params = Map<String, String>.from(uri.queryParameters);
-        params.remove('st'); // expired token hatao
+        params.remove('st');
         params.remove('dl');
         params['raw'] = '1';
         return uri
@@ -165,6 +181,49 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       return uri.toString();
     } catch (_) {
       return '';
+    }
+  }
+
+  /// Archive.org / CDN redirects resolve karta hai
+  Future<String> _resolveFinalUrl(String url) async {
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 10);
+    try {
+      var current = Uri.parse(url);
+      for (int i = 0; i < 5; i++) {
+        var req = await client.openUrl('HEAD', current);
+        req.followRedirects = false;
+        req.headers.set('User-Agent', _ua);
+        req.headers.set('Accept', '*/*');
+
+        var res = await req.close();
+        await res.drain();
+
+        if (res.statusCode == 405 || res.statusCode == 403 || res.statusCode == 400) {
+          req = await client.openUrl('GET', current);
+          req.followRedirects = false;
+          req.headers.set('User-Agent', _ua);
+          req.headers.set('Accept', '*/*');
+          req.headers.set('Range', 'bytes=0-0');
+          res = await req.close();
+          await res.drain();
+        }
+
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          final loc = res.headers.value('location');
+          if (loc != null && loc.isNotEmpty) {
+            current = current.resolve(loc);
+            continue;
+          }
+        }
+        break;
+      }
+      return current.toString();
+    } catch (e) {
+      debugPrint('Resolve redirect failed: $e');
+      return url;
+    } finally {
+      client.close();
     }
   }
 
@@ -202,6 +261,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       _muted = false;
       _controller = null;
       _webController = null;
+      _webVideoPlaying = false;
     });
 
     final raw = widget.rawUrl.trim();
@@ -251,11 +311,35 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
 <style>
 html,body{margin:0;padding:0;background:#000;width:100%;height:100%;overflow:hidden;}
-iframe,video{position:absolute;top:0;left:0;width:100%;height:100%;border:0;background:#000;}
+iframe,video{position:absolute;top:0;left:0;width:100%;height:100%;border:0;background:#000;object-fit:contain;}
 </style>
 </head>
 <body>
 $content
+<script>
+(function(){
+  function attach(){
+    var v = document.querySelector('video');
+    if (!v) return;
+    if (v.dataset.ahBound) return;
+    v.dataset.ahBound = '1';
+    v.addEventListener('play', function(){
+      try { PipBridge.postMessage('play|' + (v.videoWidth||16) + '|' + (v.videoHeight||9)); } catch(e){}
+    });
+    v.addEventListener('pause', function(){
+      try { PipBridge.postMessage('pause'); } catch(e){}
+    });
+    v.addEventListener('ended', function(){
+      try { PipBridge.postMessage('pause'); } catch(e){}
+    });
+    if (!v.paused) {
+      try { PipBridge.postMessage('play|' + (v.videoWidth||16) + '|' + (v.videoHeight||9)); } catch(e){}
+    }
+  }
+  attach();
+  setInterval(attach, 1000);
+})();
+</script>
 </body>
 </html>
 ''';
@@ -265,11 +349,32 @@ $content
     final controller = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setBackgroundColor(Colors.black)
-      ..setUserAgent(
-          'Mozilla/5.0 (Linux; Android 13; Redmi 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36')
+      ..setUserAgent(_ua)
+      ..addJavaScriptChannel(
+        'PipBridge',
+        onMessageReceived: (JavaScriptMessage message) {
+          final msg = message.message;
+          if (msg.startsWith('play')) {
+            _webVideoPlaying = true;
+            final parts = msg.split('|');
+            if (parts.length >= 3) {
+              final w = double.tryParse(parts[1]) ?? 16;
+              final h = double.tryParse(parts[2]) ?? 9;
+              if (w > 0 && h > 0) _webAspectRatio = w / h;
+            }
+            _setAutoPip(true);
+          } else if (msg == 'pause') {
+            _webVideoPlaying = false;
+            _setAutoPip(false);
+          }
+        },
+      )
       ..setNavigationDelegate(
         NavigationDelegate(
-          onPageFinished: (_) => _update(() => _loading = false),
+          onPageFinished: (_) {
+            _update(() => _loading = false);
+            _applyWebViewPipLayout(widget.isPip);
+          },
           onWebResourceError: (err) => debugPrint('WebView error: ${err.description}'),
         ),
       );
@@ -280,6 +385,39 @@ $content
       } catch (_) {}
     }
     return controller;
+  }
+
+  // ✅ Java app jaisa PiP focus CSS
+  void _applyWebViewPipLayout(bool isPip) {
+    if (_webController == null || !_useWebView) return;
+    final String js;
+    if (isPip) {
+      js = '''
+(function() {
+  var style = document.getElementById('pip-focus-style');
+  if (!style) {
+    style = document.createElement('style');
+    style.id = 'pip-focus-style';
+    document.head.appendChild(style);
+  }
+  style.textContent = `
+    html, body { margin: 0 !important; padding: 0 !important; width: 100vw !important; height: 100vh !important; overflow: hidden !important; background: #000 !important; }
+    body > *:not(.video-js):not(video):not(iframe) { visibility: hidden !important; }
+    video, .video-js, iframe { position: fixed !important; top: 0 !important; left: 0 !important; width: 100vw !important; height: 100vh !important; max-width: 100vw !important; max-height: 100vh !important; object-fit: contain !important; z-index: 2147483647 !important; visibility: visible !important; background: #000 !important; }
+  `;
+  var v = document.querySelector('video');
+  if (v && v.paused) { v.play().catch(function(){}); }
+})();
+''';
+    } else {
+      js = '''
+(function() {
+  var style = document.getElementById('pip-focus-style');
+  if (style) style.remove();
+})();
+''';
+    }
+    _webController!.runJavaScript(js);
   }
 
   Future<void> _startWebViewHtml(String html) async {
@@ -302,20 +440,38 @@ $content
     });
   }
 
+  Future<void> _startWebViewVideo(String url) async {
+    _webController = await _createWebController();
+    final content =
+        '<video src="$url" controls autoplay playsinline webkit-playsinline></video>';
+    await _webController!.loadHtmlString(_wrapHtml(content));
+    _update(() {
+      _useWebView = true;
+      _loading = false;
+      _error = null;
+    });
+  }
+
   Future<void> _startNativePlayer(String url) async {
     try {
+      _update(() => _loadSub = 'Resolving link…');
+      final finalUrl = await _resolveFinalUrl(url);
+      debugPrint('Resolved URL: $finalUrl');
+
+      _update(() => _loadSub = 'Loading stream…');
+
       final c = VideoPlayerController.networkUrl(
-        Uri.parse(url),
+        Uri.parse(finalUrl),
         videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
         httpHeaders: {
-          'User-Agent':
-              'Mozilla/5.0 (Linux; Android 13; Redmi 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          'User-Agent': _ua,
           'Accept': '*/*',
+          'Referer': 'https://archive.org/',
         },
       );
       _controller = c;
       c.addListener(_onVideoTick);
-      await c.initialize();
+      await c.initialize().timeout(const Duration(seconds: 25));
 
       if (!mounted) return;
       if (c.value.hasError) {
@@ -371,7 +527,7 @@ $content
             ctrl.value.size.width == 0 &&
             !ctrl.value.hasError) {
           _showPlaybackError(
-            'Ye video codec/format supported nahi hai. External player me kholo.',
+            'Ye video codec/format supported nahi hai. WebView ya external player me kholo.',
           );
         }
       });
@@ -382,7 +538,7 @@ $content
     } catch (e) {
       debugPrint('Native video init failed: $e');
       _showPlaybackError(
-        'Video native player me load nahi ho paya. Retry karo ya external player me kholo.',
+        'Video native player me load nahi ho paya. Retry karo, WebView me kholo ya external player me kholo.',
       );
     }
   }
@@ -544,14 +700,12 @@ $content
   }
 
   Future<void> _enterPip() async {
-    if (_useWebView) {
-      _showToast('PiP not supported for this stream');
-      return;
-    }
-    final c = _controller;
-    if (c == null || !c.value.isInitialized) {
-      _showToast('Play video first to use PiP');
-      return;
+    if (!_useWebView) {
+      final c = _controller;
+      if (c == null || !c.value.isInitialized) {
+        _showToast('Play video first to use PiP');
+        return;
+      }
     }
     if (_isFullscreen) _exitFullscreen();
     try {
@@ -741,7 +895,38 @@ $content
           if (_error != null)
             _buildError()
           else if (_useWebView && _webController != null)
-            WebViewWidget(controller: _webController!)
+            Listener(
+              onPointerDown: (_) {
+                if (_useWebView) _setAutoPip(true);
+              },
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  WebViewWidget(controller: _webController!),
+                  Positioned(
+                    top: 8,
+                    right: 8,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _webOverlayBtn(Icons.picture_in_picture_alt, 'PiP', _enterPip),
+                        const SizedBox(width: 6),
+                        _webOverlayBtn(
+                          Icons.open_in_new,
+                          'Open',
+                          () => launchUrl(
+                            Uri.parse(_normalizedUrl.isNotEmpty
+                                ? _normalizedUrl
+                                : widget.rawUrl),
+                            mode: LaunchMode.externalApplication,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            )
           else if (_controller != null && _controller!.value.isInitialized)
             _buildVideoLayer()
           else
@@ -865,6 +1050,32 @@ $content
               ),
             ),
         ],
+      ),
+    );
+  }
+
+  Widget _webOverlayBtn(IconData icon, String label, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+        decoration: BoxDecoration(
+          color: Colors.black.withOpacity(0.7),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: Colors.white24),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: Colors.white),
+            const SizedBox(width: 4),
+            Text(label,
+                style: const TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w700,
+                    color: Colors.white)),
+          ],
+        ),
       ),
     );
   }
@@ -1303,7 +1514,7 @@ $content
             ),
             const SizedBox(height: 6),
             const Text(
-              'Tap retry or open in external player.',
+              'Tap retry or open in WebView / external player.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, color: Color(0xFF9aa1b1)),
             ),
@@ -1319,6 +1530,16 @@ $content
                   ),
                   child: const Text('Retry'),
                 ),
+                if (_normalizedUrl.isNotEmpty) ...[
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    onPressed: () => _startWebViewVideo(_normalizedUrl),
+                    style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                        side: const BorderSide(color: Colors.white24)),
+                    child: const Text('WebView'),
+                  ),
+                ],
                 if (_normalizedUrl.isNotEmpty) ...[
                   const SizedBox(width: 8),
                   OutlinedButton(
