@@ -14,99 +14,170 @@ class Api {
     'Content-Type': 'application/json',
   };
 
-  /// Lightweight list for Home — video_link/description EXCLUDED for speed
+  static List<Video> _parseList(String body) {
+    final dynamic decoded = jsonDecode(body);
+    if (decoded is! List) return [];
+    return decoded
+        .whereType<Map>()
+        .map((e) => Video.fromJson(Map<String, dynamic>.from(e)))
+        .toList();
+  }
+
+  /// Home list — lightweight + multi-fallback (fixes 400 if `language` column missing)
   static Future<List<Video>> fetchHomeVideos() async {
-    final res = await http.get(
-      Uri.parse(
-        '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language'
-        '&order=created_at.desc&limit=1000',
-      ),
-      headers: _headers,
-    ).timeout(const Duration(seconds: 20));
+    const variants = [
+      'id,title,series_title,episode_number,views,thumbnail,created_at,language',
+      'id,title,series_title,episode_number,views,thumbnail,created_at',
+      '*',
+    ];
 
-    if (res.statusCode != 200) {
-      throw Exception('Failed to load videos: ${res.statusCode}');
+    for (final cols in variants) {
+      try {
+        final res = await http
+            .get(
+              Uri.parse(
+                '$_url/rest/v1/videos?select=$cols&order=created_at.desc&limit=1000',
+              ),
+              headers: _headers,
+            )
+            .timeout(const Duration(seconds: 20));
+
+        if (res.statusCode == 200) {
+          return _parseList(res.body);
+        }
+      } catch (_) {
+        // try next variant
+      }
     }
-    final List<dynamic> data = jsonDecode(res.body);
-    return data.map((e) => Video.fromJson(e)).toList();
+
+    throw Exception('Failed to load videos');
   }
 
+  /// Single video by id (includes video_link + description)
   static Future<Video?> fetchVideoById(int id) async {
-    final res = await http.get(
-      Uri.parse('$_url/rest/v1/videos?id=eq.$id&select=*&limit=1'),
-      headers: _headers,
-    ).timeout(const Duration(seconds: 15));
-
-    if (res.statusCode != 200) return null;
-    final List<dynamic> data = jsonDecode(res.body);
-    if (data.isEmpty) return null;
-    return Video.fromJson(data.first);
-  }
-
-  /// ilike query — full columns including video_link
-  static Future<List<Video>> fetchEpisodesByBaseTitle(String baseTitle) async {
-    if (baseTitle.trim().isEmpty) return [];
-    final escaped =
-        baseTitle.replaceAllMapped(RegExp(r'[\\*%_]'), (m) => '\\${m[0]}');
-    final pattern = '*$escaped*';
-
-    final uri = Uri.parse(
-      '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
-      '&series_title=ilike.${Uri.encodeComponent(pattern)}'
-      '&order=episode_number.asc.nullslast,created_at.asc',
-    );
-
     try {
-      final res = await http.get(uri, headers: _headers)
+      final res = await http
+          .get(
+            Uri.parse('$_url/rest/v1/videos?id=eq.$id&select=*&limit=1'),
+            headers: _headers,
+          )
           .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return [];
-      final List<dynamic> data = jsonDecode(res.body);
-      return data.map((e) => Video.fromJson(e)).toList();
+
+      if (res.statusCode != 200) return null;
+      final list = _parseList(res.body);
+      return list.isEmpty ? null : list.first;
     } catch (_) {
-      return [];
+      return null;
     }
   }
 
-  /// Lightweight recommended list ordered by views
-  static Future<List<Video>> fetchRecommendedVideos() async {
-    try {
-      final res = await http.get(
-        Uri.parse(
-          '$_url/rest/v1/videos?select=id,title,series_title,episode_number,thumbnail,views,created_at,language'
-          '&order=views.desc&limit=300',
-        ),
-        headers: _headers,
-      ).timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return [];
-      final List<dynamic> data = jsonDecode(res.body);
-      return data.map((e) => Video.fromJson(e)).toList();
-    } catch (_) {
-      return [];
+  /// Episodes by base title — web watch.js style (3 strategies, always keeps video_link)
+  static Future<List<Video>> fetchEpisodesByBaseTitle(String baseTitle) async {
+    final clean = baseTitle.trim();
+    if (clean.isEmpty) return [];
+
+    // Escape PostgREST ilike special chars
+    final escaped =
+        clean.replaceAllMapped(RegExp(r'[\\*%_]'), (m) => '\\${m[0]}');
+    final pattern = Uri.encodeComponent('*$escaped*');
+
+    final attempts = <String>[
+      // Strategy 1: full columns incl. video_link + language
+      '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
+          '&series_title=ilike.$pattern'
+          '&order=episode_number.asc.nullslast,created_at.asc',
+      // Strategy 2: without language
+      '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,video_link'
+          '&series_title=ilike.$pattern'
+          '&order=episode_number.asc.nullslast,created_at.asc',
+      // Strategy 3: without nullslast
+      '$_url/rest/v1/videos?select=*'
+          '&series_title=ilike.$pattern'
+          '&order=episode_number.asc,created_at.asc',
+      // Strategy 4: exact match
+      '$_url/rest/v1/videos?select=*'
+          '&series_title=eq.${Uri.encodeComponent(clean)}'
+          '&order=episode_number.asc,created_at.asc',
+    ];
+
+    for (final endpoint in attempts) {
+      try {
+        final res = await http
+            .get(Uri.parse(endpoint), headers: _headers)
+            .timeout(const Duration(seconds: 15));
+
+        if (res.statusCode == 200) {
+          final list = _parseList(res.body);
+          if (list.isNotEmpty) return list;
+        }
+      } catch (_) {
+        // try next
+      }
     }
+
+    return [];
+  }
+
+  /// Recommended ("More Like This") — views desc with fallback
+  static Future<List<Video>> fetchRecommendedVideos() async {
+    const variants = [
+      'id,title,series_title,episode_number,thumbnail,views,created_at,language',
+      'id,title,series_title,episode_number,thumbnail,views,created_at',
+      '*',
+    ];
+
+    for (final cols in variants) {
+      try {
+        final res = await http
+            .get(
+              Uri.parse(
+                '$_url/rest/v1/videos?select=$cols&order=views.desc&limit=300',
+              ),
+              headers: _headers,
+            )
+            .timeout(const Duration(seconds: 15));
+
+        if (res.statusCode == 200) {
+          return _parseList(res.body);
+        }
+      } catch (_) {
+        // next
+      }
+    }
+    return [];
   }
 
   static Future<void> incrementViews(int videoId) async {
     try {
-      await http.post(
-        Uri.parse('$_url/rest/v1/rpc/increment_video_views'),
-        headers: _headers,
-        body: jsonEncode({'video_id': videoId}),
-      ).timeout(const Duration(seconds: 8));
+      await http
+          .post(
+            Uri.parse('$_url/rest/v1/rpc/increment_video_views'),
+            headers: _headers,
+            body: jsonEncode({'video_id': videoId}),
+          )
+          .timeout(const Duration(seconds: 8));
     } catch (_) {}
   }
 
   static Future<List<Map<String, dynamic>>> fetchComments(int videoId) async {
     try {
-      final res = await http.get(
-        Uri.parse(
-          '$_url/rest/v1/comments?video_id=eq.$videoId&select=*'
-          '&order=created_at.desc&limit=200',
-        ),
-        headers: _headers,
-      ).timeout(const Duration(seconds: 12));
+      final res = await http
+          .get(
+            Uri.parse(
+              '$_url/rest/v1/comments?video_id=eq.$videoId&select=*'
+              '&order=created_at.desc&limit=200',
+            ),
+            headers: _headers,
+          )
+          .timeout(const Duration(seconds: 12));
+
       if (res.statusCode != 200) return [];
-      final List<dynamic> data = jsonDecode(res.body);
-      return data.cast<Map<String, dynamic>>();
+      final dynamic decoded = jsonDecode(res.body);
+      if (decoded is! List) return [];
+      return decoded
+          .whereType<Map>()
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
     } catch (_) {
       return [];
     }
@@ -118,15 +189,17 @@ class Api {
     String content,
   ) async {
     try {
-      final res = await http.post(
-        Uri.parse('$_url/rest/v1/comments'),
-        headers: {..._headers, 'Prefer': 'return=minimal'},
-        body: jsonEncode({
-          'video_id': videoId,
-          'user_name': userName,
-          'content': content,
-        }),
-      ).timeout(const Duration(seconds: 12));
+      final res = await http
+          .post(
+            Uri.parse('$_url/rest/v1/comments'),
+            headers: {..._headers, 'Prefer': 'return=minimal'},
+            body: jsonEncode({
+              'video_id': videoId,
+              'user_name': userName,
+              'content': content,
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
       return res.statusCode >= 200 && res.statusCode < 300;
     } catch (_) {
       return false;
