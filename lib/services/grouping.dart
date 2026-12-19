@@ -17,34 +17,69 @@ class Grouping {
     caseSensitive: false,
   );
 
+  static final RegExp _langBracketRe = RegExp(
+    r'[\[\(]\s*(?:hindi|english|eng|hin|japanese|jpn|sub|subbed|dub|dubbed|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*[\]\)]',
+    caseSensitive: false,
+  );
+
+  static final RegExp _langDashRe = RegExp(
+    r'\s*[-–—]\s*(?:hindi|english|eng|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*$',
+    caseSensitive: false,
+  );
+
+  static final RegExp _langTrailRe = RegExp(
+    r'\s+(?:hindi|english|eng|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*$',
+    caseSensitive: false,
+  );
+
   static String stripLanguageTags(String raw) {
     return raw
-        .replaceAll(
-            RegExp(
-                r'[\[\(]\s*(?:hindi|english|eng|hin|japanese|jpn|sub|subbed|dub|dubbed|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*[\]\)]',
-                caseSensitive: false),
-            ' ')
-        .replaceAll(
-            RegExp(
-                r'\s*[-–—]\s*(?:hindi|english|eng|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*$',
-                caseSensitive: false),
-            ' ')
-        .replaceAll(
-            RegExp(
-                r'\s+(?:hindi|english|eng|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*$',
-                caseSensitive: false),
-            ' ')
+        .replaceAll(_langBracketRe, ' ')
+        .replaceAll(_langDashRe, ' ')
+        .replaceAll(_langTrailRe, ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
+  }
+
+  static String getBaseTitle(Video v) {
+    return stripLanguageTags(v.seriesTitle);
   }
 
   static String makeGroupKey(String raw) {
     final base = stripLanguageTags(raw);
     return (base.isEmpty ? raw : base)
         .toLowerCase()
-        .replaceAll(RegExp(r'\bseason\s*0+(\d+)\b'), 'season \$1')
+        .replaceAllMapped(
+          RegExp(r'\bseason\s*0+(\d+)\b'),
+          (m) => 'season ${m.group(1)}',
+        )
         .replaceAll(RegExp(r'[^a-z0-9]+'), ' ')
         .trim();
+  }
+
+  /// Web watch.js jaisa language detection
+  static String detectLanguage(Video v) {
+    final explicit = (v.language ?? '').toLowerCase().trim();
+    if (explicit.isNotEmpty) {
+      if (RegExp(r'hindi|hin\b|हिंदी').hasMatch(explicit)) return 'hindi';
+      if (RegExp(r'english|eng\b').hasMatch(explicit)) return 'english';
+      if (RegExp(r'sub\b|subbed').hasMatch(explicit)) return 'sub';
+      return explicit;
+    }
+
+    final src = v.seriesTitle.toLowerCase();
+    if (RegExp(r'[\[\(]\s*(?:hindi|hin)\b').hasMatch(src)) return 'hindi';
+    if (RegExp(r'[\[\(]\s*(?:english|eng)\b').hasMatch(src)) return 'english';
+    if (RegExp(r'[\[\(]\s*(?:subbed|sub)\b').hasMatch(src)) return 'sub';
+
+    if (RegExp(r'(?:\s+[-–—]\s*|\s+)(?:hindi|hin)(?:\s*(?:dub|sub|subbed|dubbed))?\s*$')
+        .hasMatch(src)) return 'hindi';
+    if (RegExp(r'(?:\s+[-–—]\s*|\s+)(?:english|eng)(?:\s*(?:dub|sub|subbed|dubbed))?\s*$')
+        .hasMatch(src)) return 'english';
+    if (RegExp(r'(?:\s+[-–—]\s*|\s+)(?:subbed|sub)\s*$').hasMatch(src))
+      return 'sub';
+
+    return 'default';
   }
 
   static List<Series> groupVideos(List<Video> videos) {
