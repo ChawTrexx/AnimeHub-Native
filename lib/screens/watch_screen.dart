@@ -145,7 +145,6 @@ class _WatchScreenState extends State<WatchScreen> {
         _languageGroups = groups;
         _availableLangs = explicitLangs;
         _selectedLang = selected;
-        // ✅ Fixed: use _sorted(...) instead of _sortEpisodes(...)
         _visibleEpisodes = _sorted(groups[selected] ?? episodes);
         _loading = false;
       });
@@ -410,8 +409,9 @@ class _WatchScreenState extends State<WatchScreen> {
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                // Player Stage
+                // ===== COMPACT PLAYER STAGE (Web CSS aspect-ratio match) =====
                 Container(
+                  width: double.infinity,
                   decoration: const BoxDecoration(
                     color: Colors.black,
                     border: Border(
@@ -419,13 +419,20 @@ class _WatchScreenState extends State<WatchScreen> {
                       bottom: BorderSide(color: Color(0xFF3c3c3c), width: 2),
                     ),
                   ),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(
-                      maxHeight: MediaQuery.of(context).size.height * 0.79,
-                    ),
-                    child: Center(
-                      child: AspectRatio(
-                        aspectRatio: _playerAR,
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final maxW = constraints.maxWidth;
+                      final maxH = MediaQuery.of(context).size.height * 0.79;
+                      final safeAR = (_playerAR.isFinite && _playerAR > 0.3)
+                          ? _playerAR
+                          : (16 / 9);
+
+                      double targetH = maxW / safeAR;
+                      if (targetH > maxH) targetH = maxH;
+
+                      return SizedBox(
+                        width: maxW,
+                        height: targetH,
                         child: VideoPlayerView(
                           key: ValueKey(_current!.id),
                           rawUrl: _current!.videoUrl ?? '',
@@ -436,13 +443,17 @@ class _WatchScreenState extends State<WatchScreen> {
                           onNext: _nextEpisode,
                           onEnded: _nextEpisode,
                           onAspectRatio: (ar) {
-                            if (mounted && (ar - _playerAR).abs() > 0.02) {
+                            if (mounted &&
+                                ar.isFinite &&
+                                ar >= 0.4 &&
+                                ar <= 3.2 &&
+                                (ar - _playerAR).abs() > 0.02) {
                               setState(() => _playerAR = ar);
                             }
                           },
                         ),
-                      ),
-                    ),
+                      );
+                    },
                   ),
                 ),
 
