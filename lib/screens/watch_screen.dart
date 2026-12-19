@@ -113,32 +113,82 @@ class _WatchScreenState extends State<WatchScreen> {
 
   List<Video> _sorted(List<Video> list) => [...list]..sort(_sortEpisodes);
 
-  /// Selected language + default episodes merge karke visible list deta hai
-  List<Video> _getVisibleForLang(String? lang) {
+  /// ✅ Deduplicate by episodeNumber & merge language fallbacks
+  List<Video> _buildVisibleEpisodes(String? lang) {
     final selected = lang ?? _selectedLang ?? 'default';
-    var visible = _sorted(_languageGroups[selected] ?? _allSeriesEpisodes);
+    final Map<int, Video> byEp = {};
 
-    // Agar Hindi/Eng group me kam episodes hain, bina-tag wale (default) episodes bhi add karo
-    if (selected != 'default' &&
-        (_languageGroups['default']?.isNotEmpty ?? false)) {
-      final ids = visible.map((e) => e.id).toSet();
-      for (final v in _languageGroups['default']!) {
-        if (!ids.contains(v.id)) visible.add(v);
+    // 1. Selected language pehle
+    for (final v in _languageGroups[selected] ?? const <Video>[]) {
+      final ep = v.episodeNumber ?? 0;
+      if (ep > 0) byEp[ep] = v;
+    }
+
+    // 2. 'default' (bina language tag wale) se missing episodes bharo
+    if (selected != 'default') {
+      for (final v in _languageGroups['default'] ?? const <Video>[]) {
+        final ep = v.episodeNumber ?? 0;
+        if (ep > 0 && !byEp.containsKey(ep)) {
+          byEp[ep] = v;
+        }
       }
-      visible = _sorted(visible);
     }
 
-    // Safety fallback: agar sirf 1 episode bacha ho par series me multiple hain
-    if (visible.length <= 1 && _allSeriesEpisodes.length > 1) {
-      visible = _sorted(_allSeriesEpisodes);
+    // 3. Safety: agar koi episode number abhi bhi missing hai to _allSeriesEpisodes se bharo
+    for (final v in _allSeriesEpisodes) {
+      final ep = v.episodeNumber ?? 0;
+      if (ep > 0 && !byEp.containsKey(ep)) {
+        byEp[ep] = v;
+      }
     }
 
-    return visible;
+    // 4. Agar kisi video me episodeNumber null/0 hai
+    final cur = _current;
+    if (cur != null && (cur.episodeNumber == null || cur.episodeNumber! <= 0)) {
+      byEp[0] = cur;
+    }
+
+    if (byEp.isEmpty) {
+      // fallback: unique by id
+      final Map<int, Video> byId = {};
+      for (final v in _allSeriesEpisodes) {
+        byId[v.id] = v;
+      }
+      return _sorted(byId.values.toList());
+    }
+
+    final entries = byEp.entries.toList()
+      ..sort((a, b) => a.key.compareTo(b.key));
+    final result = entries.map((e) => e.value).toList();
+
+    // Current video ensure in list (same episode number replace)
+    if (cur != null) {
+      final idx = result.indexWhere((e) => e.id == cur.id);
+      if (idx == -1) {
+        final epIdx = result.indexWhere((e) => e.episodeNumber == cur.episodeNumber);
+        if (epIdx != -1) {
+          result[epIdx] = cur;
+        } else {
+          result.add(cur);
+          result.sort(_sortEpisodes);
+        }
+      }
+    }
+
+    return result;
   }
 
   Future<void> _load() async {
     try {
-      final current = await Api.fetchVideoById(_currentVideoId);
+      // Parallel: current video + full pool
+      final results = await Future.wait([
+        Api.fetchVideoById(_currentVideoId),
+        Api.fetchAllEpisodesPool(),
+      ]);
+
+      final current = results[0] as Video?;
+      final pool = results[1] as List<Video>;
+
       if (current == null) {
         if (mounted) setState(() => _loading = false);
         return;
@@ -147,14 +197,30 @@ class _WatchScreenState extends State<WatchScreen> {
       await WatchlistService.saveWatchedToLocal(current);
       Api.incrementViews(current.id);
 
-      final baseTitle = Grouping.getBaseTitle(current);
-      var episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
-      if (episodes.isEmpty) episodes = [current];
+      final currentKey = Grouping.makeGroupKey(current.seriesTitle);
 
-      if (!episodes.any((e) => e.id == current.id)) {
-        episodes.insert(0, current);
+      // ✅ Local grouping — bilkul Home screen jaisa (saare 7 episodes milenge)
+      List<Video> episodes = pool
+          .where((v) => Grouping.makeGroupKey(v.seriesTitle) == currentKey)
+          .toList();
+
+      // Fallback agar pool empty/limited ho
+      if (episodes.isEmpty) {
+        final baseTitle = Grouping.getBaseTitle(current);
+        episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
       }
 
+      if (episodes.isEmpty) episodes = [current];
+
+      // Current video ensure karo
+      if (!episodes.any((e) => e.id == current.id)) {
+        episodes.add(current);
+      }
+
+      // Extra safety: same base title filter sirf agar pool se aaye aur groupKey match na kare
+      episodes.sort(_sortEpisodes);
+
+      // Language groups
       final groups = <String, List<Video>>{};
       for (final v in episodes) {
         final lang = Grouping.detectLanguage(v);
@@ -169,7 +235,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
       final currentLang = Grouping.detectLanguage(current);
       String selected;
-      if (groups.containsKey(currentLang)) {
+      if (groups.containsKey(currentLang) && currentLang != 'default') {
         selected = currentLang;
       } else if (groups.containsKey('default')) {
         selected = 'default';
@@ -180,14 +246,13 @@ class _WatchScreenState extends State<WatchScreen> {
       _allSeriesEpisodes = episodes;
       _languageGroups = groups;
       _selectedLang = selected;
-      final visible = _getVisibleForLang(selected);
 
       if (!mounted) return;
       setState(() {
         _current = current;
         _viewsCount = current.views + 1;
         _availableLangs = explicitLangs;
-        _visibleEpisodes = visible;
+        _visibleEpisodes = _buildVisibleEpisodes(selected);
         _loading = false;
       });
 
@@ -214,19 +279,28 @@ class _WatchScreenState extends State<WatchScreen> {
     }
     target ??= group.first;
 
-    _playEpisode(target, newLang: lang);
+    _playEpisode(target, newLang: lang, keepLangSelection: true);
   }
 
-  void _playEpisode(Video v, {String? newLang}) {
+  void _playEpisode(
+    Video v, {
+    String? newLang,
+    bool keepLangSelection = false,
+  }) {
     WatchlistService.saveWatchedToLocal(v);
     Api.incrementViews(v.id);
-    final lang = newLang ?? _selectedLang;
+
+    final langToUse = keepLangSelection
+        ? (newLang ?? _selectedLang)
+        : (newLang ?? _selectedLang);
+
     setState(() {
       _current = v;
       _currentVideoId = v.id;
       _viewsCount = v.views + 1;
       if (newLang != null) _selectedLang = newLang;
-      _visibleEpisodes = _getVisibleForLang(lang);
+      if (langToUse != null) _selectedLang = langToUse;
+      _visibleEpisodes = _buildVisibleEpisodes(_selectedLang);
       _comments = [];
       _commentsLoaded = false;
       _commentsOpen = false;
@@ -849,7 +923,6 @@ class _WatchScreenState extends State<WatchScreen> {
                     color: Colors.white,
                   ),
                 ),
-                // ❌ "X aired" badge hata diya gaya hai
                 const SizedBox(width: 8),
                 Container(
                   height: 28,
