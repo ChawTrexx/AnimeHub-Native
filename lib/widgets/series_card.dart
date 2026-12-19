@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:cached_network_image/cached_network_image.dart';
 import '../models/series.dart';
-import '../models/video.dart';
 
 class SeriesCard extends StatelessWidget {
   final Series series;
@@ -15,8 +14,16 @@ class SeriesCard extends StatelessWidget {
         series.firstEpisode.thumbnail ??
         '';
 
+    final latestEp = series.latestEpisode;
+    final epNum = latestEp.episodeNumber != null
+        ? latestEp.episodeNumber!.toString().padLeft(2, '0')
+        : series.epCount.toString().padLeft(2, '0');
+
+    final subtitle = '${series.displayTitle} (Season 1) [Ep$epNum Added]';
+
     return GestureDetector(
       onTap: onTap,
+      behavior: HitTestBehavior.opaque,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -27,31 +34,37 @@ class SeriesCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Container(color: const Color(0xFF1c2230)),
+                  Container(color: const Color(0xFF141923)),
                   if (thumb.isNotEmpty)
                     CachedNetworkImage(
                       imageUrl: thumb,
                       fit: BoxFit.cover,
                       placeholder: (_, __) =>
-                          Container(color: const Color(0xFF1c2230)),
+                          Container(color: const Color(0xFF141923)),
                       errorWidget: (_, __, ___) =>
-                          Container(color: const Color(0xFF1c2230)),
+                          Container(color: const Color(0xFF141923)),
                     ),
-                  _badgeOverlay(),
+                  Positioned(
+                    top: 6,
+                    left: 6,
+                    child: _badgeStack(),
+                  ),
                 ],
               ),
             ),
           ),
-          const SizedBox(height: 8),
-          Text(
-            '${series.baseTitle} (Season 1) [Ep${series.epCount.toString().padLeft(2, '0')} Added]',
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: Color(0xFFe4e4e7),
-              height: 1.35,
+          const SizedBox(height: 6),
+          Flexible(
+            child: Text(
+              subtitle,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: Color(0xFFe4e4e7),
+                height: 1.3,
+              ),
             ),
           ),
         ],
@@ -59,15 +72,15 @@ class SeriesCard extends StatelessWidget {
     );
   }
 
-  Widget _badgeOverlay() {
+  Widget _badgeStack() {
     final badges = <Widget>[];
     if (series.dubLang == 'both') {
       badges.add(_badge('Eng Dub', const Color(0xFF0284c7), Colors.white));
-      badges.add(_badge('Hindi Dub', const Color(0xFFf4b41a), Colors.black));
+      badges.add(_badge('Hindi Dub', const Color(0xFFf4b41a), const Color(0xFF0c0f16)));
     } else if (series.dubLang == 'eng') {
       badges.add(_badge('Eng Dub', const Color(0xFF0284c7), Colors.white));
     } else if (series.dubLang == 'hindi') {
-      badges.add(_badge('Hindi Dub', const Color(0xFFf4b41a), Colors.black));
+      badges.add(_badge('Hindi Dub', const Color(0xFFf4b41a), const Color(0xFF0c0f16)));
     }
 
     if (series.dramaOrigin == 'korean') {
@@ -77,19 +90,12 @@ class SeriesCard extends StatelessWidget {
     }
 
     if (badges.isEmpty) return const SizedBox.shrink();
-
-    return Positioned(
-      top: 6,
-      left: 6,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: badges
-            .map((b) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: b,
-                ))
-            .toList(),
-      ),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (final b in badges)
+          Padding(padding: const EdgeInsets.only(bottom: 4), child: b),
+      ],
     );
   }
 
@@ -97,7 +103,7 @@ class SeriesCard extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: bg,
+        color: bg.withOpacity(0.95),
         borderRadius: BorderRadius.circular(99),
         border: Border.all(color: Colors.white24),
         boxShadow: const [
