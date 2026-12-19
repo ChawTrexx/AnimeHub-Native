@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../models/series.dart';
+import 'fast_thumb.dart';
 
 class HeroCarousel extends StatefulWidget {
   final List<Series> series;
@@ -64,7 +64,7 @@ class _HeroCarouselState extends State<HeroCarousel> {
             controller: _controller,
             itemCount: widget.series.length,
             onPageChanged: (i) => setState(() => _index = i),
-            itemBuilder: (context, i) => _buildSlide(widget.series[i]),
+            itemBuilder: (context, i) => _buildSlide(widget.series[i], i),
           ),
           Positioned(
             right: 12,
@@ -93,14 +93,18 @@ class _HeroCarouselState extends State<HeroCarousel> {
     );
   }
 
-  Widget _buildSlide(Series s) {
+  Widget _buildSlide(Series s, int i) {
     final thumb = s.firstEpisode.thumbnail ?? s.latestEpisode.thumbnail ?? '';
     return Stack(
       fit: StackFit.expand,
       children: [
-        Container(color: const Color(0xFF141923)),
+        const ColoredBox(color: Color(0xFF141923)),
         if (thumb.isNotEmpty)
-          CachedNetworkImage(imageUrl: thumb, fit: BoxFit.cover),
+          FastThumb(
+            url: thumb,
+            memCacheWidth: 800,
+            freezeGif: i != _index,
+          ),
         DecoratedBox(
           decoration: BoxDecoration(
             gradient: LinearGradient(
