@@ -16,10 +16,10 @@ class Series {
   final Video latestEpisode;
   final int epCount;
 
-  String? dubLang;     // 'eng', 'hindi', 'both'
-  String? dubLabel;    // '[Eng Dub]', '[Hindi Dub]', '[Multi Audio]'
-  String? dramaOrigin; // 'korean', 'chinese'
-  String? dramaLabel;  // '[K-Drama]', '[C-Drama]'
+  String? dubLang;
+  String? dubLabel;
+  String? dramaOrigin;
+  String? dramaLabel;
   List<String> genres;
 
   Series({
@@ -56,8 +56,7 @@ class Series {
         .where((s) => s != null && s.isNotEmpty)
         .join(' ');
     if (prefix.isEmpty) return baseTitle;
-    var clean = baseTitle;
-    clean = clean.replaceAll(
+    var clean = baseTitle.replaceAll(
       RegExp(
         r'\[(eng(lish)?\s*dub(bed)?|hindi\s*dub(bed)?|k[\s-]?drama|c[\s-]?drama|multi\s*audio|dual\s*audio)\]',
         caseSensitive: false,
