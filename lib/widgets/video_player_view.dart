@@ -120,23 +120,16 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     return const Rational(16, 9);
   }
 
-  // ✅ floating v6: auto PiP on minimize
   Future<void> _setAutoPip(bool enable) async {
     if (_useWebView) return;
-
     try {
       if (enable) {
         if (_autoPipEnabled) return;
-
         final avail = await _floating.isPipAvailable;
         if (!avail) return;
-
-        final currentStatus = await _floating.pipStatus;
-        if (currentStatus == PiPStatus.enabled) return;
-
-        await _floating.enable(
-          OnLeavePiP(aspectRatio: _playerRational()),
-        );
+        final status = await _floating.pipStatus;
+        if (status == PiPStatus.enabled) return;
+        await _floating.enable(OnLeavePiP(aspectRatio: _playerRational()));
         _autoPipEnabled = true;
       } else {
         if (!_autoPipEnabled) return;
@@ -167,19 +160,10 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
-  bool _isDirectMediaUrl(String url) {
-    try {
-      final path = Uri.parse(url).path.toLowerCase();
-      return RegExp(r'\.(mp4|mkv|webm|m3u8|mov|m4v|ts|flv|avi)$').hasMatch(path) ||
-          url.toLowerCase().contains('.m3u8');
-    } catch (_) {
-      return false;
-    }
-  }
-
   bool _isEmbedUrl(String url) {
     final lower = url.toLowerCase();
     return lower.contains('/embed') ||
+        lower.contains('/e/') ||
         lower.contains('player.') ||
         lower.contains('streamtape') ||
         lower.contains('dood') ||
@@ -221,6 +205,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       return;
     }
 
+    // Iframe HTML direct pass
     if (raw.toLowerCase().startsWith('<iframe')) {
       var iframe = raw;
       if (!iframe.toLowerCase().contains('allow=')) {
@@ -244,10 +229,12 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
     _normalizedUrl = normalized;
 
-    if (_isDirectMediaUrl(normalized) && !_isEmbedUrl(normalized)) {
-      await _startNativePlayer(normalized);
-    } else {
+    // Embed URLs -> WebView iframe only
+    // Direct media URLs -> Native Flutter player only (NO WebView <video>)
+    if (_isEmbedUrl(normalized)) {
       await _startWebViewUrl(normalized);
+    } else {
+      await _startNativePlayer(normalized);
     }
   }
 
@@ -277,17 +264,10 @@ $content
           'Mozilla/5.0 (Linux; Android 13; Redmi 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36')
       ..setNavigationDelegate(
         NavigationDelegate(
-          onPageFinished: (_) {
-            _update(() {
-              _loading = false;
-            });
-          },
-          onWebResourceError: (err) {
-            debugPrint('WebView error: ${err.description}');
-          },
+          onPageFinished: (_) => _update(() => _loading = false),
+          onWebResourceError: (err) => debugPrint('WebView error: ${err.description}'),
         ),
       );
-
     if (controller.platform is AndroidWebViewController) {
       final android = controller.platform as AndroidWebViewController;
       try {
@@ -306,11 +286,11 @@ $content
     });
   }
 
+  // ✅ Sirf iframe embed ke liye — <video controls autoplay playsinline> hata diya
   Future<void> _startWebViewUrl(String url) async {
     _webController = await _createWebController();
-    final content = _isDirectMediaUrl(url)
-        ? '<video src="$url" controls autoplay playsinline webkit-playsinline></video>'
-        : '<iframe src="$url" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>';
+    final content =
+        '<iframe src="$url" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>';
     await _webController!.loadHtmlString(_wrapHtml(content));
     _update(() {
       _useWebView = true;
@@ -323,6 +303,11 @@ $content
       final c = VideoPlayerController.networkUrl(
         Uri.parse(url),
         videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+        httpHeaders: {
+          'User-Agent':
+              'Mozilla/5.0 (Linux; Android 13; Redmi 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          'Accept': '*/*',
+        },
       );
       _controller = c;
       c.addListener(_onVideoTick);
@@ -330,7 +315,7 @@ $content
 
       if (!mounted) return;
       if (c.value.hasError) {
-        _fallbackToWebView('Native player error: ${c.value.errorDescription}');
+        _showPlaybackError(c.value.errorDescription ?? 'Native player error');
         return;
       }
 
@@ -353,7 +338,6 @@ $content
         _progress = 1.0;
         _loadSub = 'Ready';
       });
-      _hideLoaderDelayed();
 
       try {
         await c.setVolume(1);
@@ -371,9 +355,7 @@ $content
           });
           await _setAutoPip(true);
         } catch (_) {
-          _update(() {
-            _showBigPlay = true;
-          });
+          _update(() => _showBigPlay = true);
         }
       }
 
@@ -384,7 +366,9 @@ $content
             ctrl.value.isInitialized &&
             ctrl.value.size.width == 0 &&
             !ctrl.value.hasError) {
-          _fallbackToWebView('Format not supported (codec issue)');
+          _showPlaybackError(
+            'Ye video codec/format supported nahi hai. External player me kholo.',
+          );
         }
       });
 
@@ -393,42 +377,27 @@ $content
       });
     } catch (e) {
       debugPrint('Native video init failed: $e');
-      _fallbackToWebView('Codec/Network issue');
+      _showPlaybackError(
+        'Video native player me load nahi ho paya. Retry karo ya external player me kholo.',
+      );
     }
   }
 
-  void _hideLoaderDelayed() {
-    Future.delayed(const Duration(milliseconds: 120), () {
-      if (mounted) {
-        _update(() {
-          _loading = false;
-        });
-      }
-    });
-  }
-
-  void _fallbackToWebView(String reason) {
-    debugPrint('Fallback to WebView: $reason');
+  void _showPlaybackError(String msg) {
     _setAutoPip(false);
-    if (_normalizedUrl.isNotEmpty) {
-      _startWebViewUrl(_normalizedUrl);
-    } else if (_iframeHtml.isNotEmpty) {
-      _startWebViewHtml(_wrapHtml(_iframeHtml));
-    } else {
-      _update(() {
-        _loading = false;
-        _error = 'Video play nahi ho paya ($reason)';
-        _errorLink = _normalizedUrl;
-      });
-    }
+    _update(() {
+      _loading = false;
+      _useWebView = false;
+      _error = msg;
+      _errorLink = _normalizedUrl;
+    });
   }
 
   void _onVideoTick() {
     final c = _controller;
     if (c == null || !mounted) return;
-
     if (c.value.hasError) {
-      _fallbackToWebView(c.value.errorDescription ?? 'Playback error');
+      _showPlaybackError(c.value.errorDescription ?? 'Playback error');
       return;
     }
 
@@ -503,9 +472,7 @@ $content
     _hideTimer?.cancel();
     if (_controller == null || !_isPlaying) return;
     _hideTimer = Timer(const Duration(milliseconds: 2800), () {
-      if (mounted && _isPlaying) {
-        _update(() => _controlsVisible = false);
-      }
+      if (mounted && _isPlaying) _update(() => _controlsVisible = false);
     });
   }
 
@@ -572,32 +539,25 @@ $content
     });
   }
 
-  // ✅ Manual PiP button: ImmediatePiP
   Future<void> _enterPip() async {
     if (_useWebView) {
       _showToast('PiP not supported for this stream');
       return;
     }
-
     final c = _controller;
     if (c == null || !c.value.isInitialized) {
       _showToast('Play video first to use PiP');
       return;
     }
-
     if (_isFullscreen) _exitFullscreen();
-
     try {
       final available = await _floating.isPipAvailable;
       if (!available) {
         _showToast('PiP not supported on this device');
         return;
       }
-
       _autoPipEnabled = false;
-      await _floating.enable(
-        ImmediatePiP(aspectRatio: _playerRational()),
-      );
+      await _floating.enable(ImmediatePiP(aspectRatio: _playerRational()));
     } catch (e) {
       debugPrint('PiP enter error: $e');
       _showToast('Could not enter PiP mode');
@@ -622,7 +582,8 @@ $content
     if (box == null) return;
     final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
     final topLeft = box.localToGlobal(Offset.zero, ancestor: overlay);
-    final bottomLeft = box.localToGlobal(Offset(0, box.size.height), ancestor: overlay);
+    final bottomLeft =
+        box.localToGlobal(Offset(0, box.size.height), ancestor: overlay);
     final position = RelativeRect.fromRect(
       Rect.fromPoints(topLeft, bottomLeft),
       Offset.zero & overlay.size,
@@ -1338,7 +1299,7 @@ $content
             ),
             const SizedBox(height: 6),
             const Text(
-              'Tap retry or open in WebView / browser.',
+              'Tap retry or open in external player.',
               textAlign: TextAlign.center,
               style: TextStyle(fontSize: 12.5, color: Color(0xFF9aa1b1)),
             ),
@@ -1357,18 +1318,8 @@ $content
                 if (_normalizedUrl.isNotEmpty) ...[
                   const SizedBox(width: 8),
                   OutlinedButton(
-                    onPressed: () => _startWebViewUrl(_normalizedUrl),
-                    style: OutlinedButton.styleFrom(
-                        foregroundColor: Colors.white,
-                        side: const BorderSide(color: Colors.white24)),
-                    child: const Text('WebView'),
-                  ),
-                ],
-                if ((_errorLink ?? _normalizedUrl).isNotEmpty) ...[
-                  const SizedBox(width: 8),
-                  OutlinedButton(
                     onPressed: () => launchUrl(
-                      Uri.parse(_errorLink ?? _normalizedUrl),
+                      Uri.parse(_normalizedUrl),
                       mode: LaunchMode.externalApplication,
                     ),
                     style: OutlinedButton.styleFrom(
