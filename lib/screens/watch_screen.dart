@@ -43,7 +43,7 @@ class _RecSeries {
 }
 
 class _WatchScreenState extends State<WatchScreen> {
-  final GlobalKey _playerKey = GlobalKey();   // ✅ preserve video state in PiP
+  final GlobalKey _playerKey = GlobalKey();
 
   late int _currentVideoId = widget.videoId;
   Video? _current;
@@ -78,7 +78,6 @@ class _WatchScreenState extends State<WatchScreen> {
     _initUserName();
     _load();
 
-    // ✅ PiP status listen
     _pipSub = Floating().pipStatusStream.listen((status) {
       final pip = status == PiPStatus.enabled;
       if (mounted && pip != _isPip) {
@@ -104,6 +103,39 @@ class _WatchScreenState extends State<WatchScreen> {
     if (mounted) setState(() => _userName = name!);
   }
 
+  int _sortEpisodes(Video a, Video b) {
+    final da = a.episodeNumber ?? 999999;
+    final db = b.episodeNumber ?? 999999;
+    if (da != db) return da.compareTo(db);
+    return (a.createdAt?.millisecondsSinceEpoch ?? 0)
+        .compareTo(b.createdAt?.millisecondsSinceEpoch ?? 0);
+  }
+
+  List<Video> _sorted(List<Video> list) => [...list]..sort(_sortEpisodes);
+
+  /// Selected language + default episodes merge karke visible list deta hai
+  List<Video> _getVisibleForLang(String? lang) {
+    final selected = lang ?? _selectedLang ?? 'default';
+    var visible = _sorted(_languageGroups[selected] ?? _allSeriesEpisodes);
+
+    // Agar Hindi/Eng group me kam episodes hain, bina-tag wale (default) episodes bhi add karo
+    if (selected != 'default' &&
+        (_languageGroups['default']?.isNotEmpty ?? false)) {
+      final ids = visible.map((e) => e.id).toSet();
+      for (final v in _languageGroups['default']!) {
+        if (!ids.contains(v.id)) visible.add(v);
+      }
+      visible = _sorted(visible);
+    }
+
+    // Safety fallback: agar sirf 1 episode bacha ho par series me multiple hain
+    if (visible.length <= 1 && _allSeriesEpisodes.length > 1) {
+      visible = _sorted(_allSeriesEpisodes);
+    }
+
+    return visible;
+  }
+
   Future<void> _load() async {
     try {
       final current = await Api.fetchVideoById(_currentVideoId);
@@ -118,14 +150,6 @@ class _WatchScreenState extends State<WatchScreen> {
       final baseTitle = Grouping.getBaseTitle(current);
       var episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
       if (episodes.isEmpty) episodes = [current];
-
-      if (baseTitle.isNotEmpty && episodes.isNotEmpty) {
-        final btLower = baseTitle.toLowerCase();
-        final strict = episodes
-            .where((v) => Grouping.getBaseTitle(v).toLowerCase() == btLower)
-            .toList();
-        if (strict.isNotEmpty) episodes = strict;
-      }
 
       if (!episodes.any((e) => e.id == current.id)) {
         episodes.insert(0, current);
@@ -153,15 +177,17 @@ class _WatchScreenState extends State<WatchScreen> {
         selected = groups.keys.isNotEmpty ? groups.keys.first : 'default';
       }
 
+      _allSeriesEpisodes = episodes;
+      _languageGroups = groups;
+      _selectedLang = selected;
+      final visible = _getVisibleForLang(selected);
+
       if (!mounted) return;
       setState(() {
         _current = current;
         _viewsCount = current.views + 1;
-        _allSeriesEpisodes = episodes;
-        _languageGroups = groups;
         _availableLangs = explicitLangs;
-        _selectedLang = selected;
-        _visibleEpisodes = _sorted(groups[selected] ?? episodes);
+        _visibleEpisodes = visible;
         _loading = false;
       });
 
@@ -172,16 +198,6 @@ class _WatchScreenState extends State<WatchScreen> {
       if (mounted) setState(() => _loading = false);
     }
   }
-
-  int _sortEpisodes(Video a, Video b) {
-    final da = a.episodeNumber ?? 999999;
-    final db = b.episodeNumber ?? 999999;
-    if (da != db) return da.compareTo(db);
-    return (a.createdAt?.millisecondsSinceEpoch ?? 0)
-        .compareTo(b.createdAt?.millisecondsSinceEpoch ?? 0);
-  }
-
-  List<Video> _sorted(List<Video> list) => [...list]..sort(_sortEpisodes);
 
   void _changeLang(String lang) {
     if (lang == _selectedLang) return;
@@ -204,13 +220,13 @@ class _WatchScreenState extends State<WatchScreen> {
   void _playEpisode(Video v, {String? newLang}) {
     WatchlistService.saveWatchedToLocal(v);
     Api.incrementViews(v.id);
+    final lang = newLang ?? _selectedLang;
     setState(() {
       _current = v;
       _currentVideoId = v.id;
       _viewsCount = v.views + 1;
       if (newLang != null) _selectedLang = newLang;
-      final lang = newLang ?? _selectedLang;
-      _visibleEpisodes = _sorted(_languageGroups[lang] ?? [v]);
+      _visibleEpisodes = _getVisibleForLang(lang);
       _comments = [];
       _commentsLoaded = false;
       _commentsOpen = false;
@@ -384,7 +400,6 @@ class _WatchScreenState extends State<WatchScreen> {
         ? _current!.seriesTitle
         : _current!.title;
 
-    // ✅ PiP mode me sirf video wala minimal UI
     if (_isPip) {
       return Scaffold(
         backgroundColor: Colors.black,
@@ -479,7 +494,7 @@ class _WatchScreenState extends State<WatchScreen> {
                         width: maxW,
                         height: targetH,
                         child: VideoPlayerView(
-                          key: _playerKey,   // ✅ same key, state preserve
+                          key: _playerKey,
                           isPip: false,
                           rawUrl: _current!.videoUrl ?? '',
                           videoId: _current!.id,
@@ -834,24 +849,7 @@ class _WatchScreenState extends State<WatchScreen> {
                     color: Colors.white,
                   ),
                 ),
-                const SizedBox(width: 10),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.04),
-                    borderRadius: BorderRadius.circular(6),
-                    border: Border.all(color: Colors.white.withOpacity(0.06)),
-                  ),
-                  child: Text(
-                    '${_visibleEpisodes.length} aired',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFFd1d5db),
-                    ),
-                  ),
-                ),
+                // ❌ "X aired" badge hata diya gaya hai
                 const SizedBox(width: 8),
                 Container(
                   height: 28,
