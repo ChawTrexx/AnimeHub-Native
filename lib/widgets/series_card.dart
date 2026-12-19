@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../models/series.dart';
+import 'fast_thumb.dart';
 
 class SeriesCard extends StatelessWidget {
   final Series series;
@@ -34,16 +34,11 @@ class SeriesCard extends StatelessWidget {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  Container(color: const Color(0xFF141923)),
-                  if (thumb.isNotEmpty)
-                    CachedNetworkImage(
-                      imageUrl: thumb,
-                      fit: BoxFit.cover,
-                      placeholder: (_, __) =>
-                          Container(color: const Color(0xFF141923)),
-                      errorWidget: (_, __, ___) =>
-                          Container(color: const Color(0xFF141923)),
-                    ),
+                  FastThumb(
+                    url: thumb,
+                    memCacheWidth: 260,
+                    freezeGif: true,
+                  ),
                   Positioned(
                     top: 6,
                     left: 6,
