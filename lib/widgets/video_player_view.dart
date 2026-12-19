@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:floating/floating.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
@@ -11,6 +12,7 @@ import '../services/grouping.dart';
 class VideoPlayerView extends StatefulWidget {
   final String rawUrl;
   final int videoId;
+  final bool isPip;                 // ✅ PiP mode flag
   final List<String> availableLangs;
   final String? selectedLang;
   final void Function(String lang)? onSelectLang;
@@ -22,6 +24,7 @@ class VideoPlayerView extends StatefulWidget {
     super.key,
     required this.rawUrl,
     required this.videoId,
+    this.isPip = false,
     this.availableLangs = const [],
     this.selectedLang,
     this.onSelectLang,
@@ -35,6 +38,8 @@ class VideoPlayerView extends StatefulWidget {
 }
 
 class _VideoPlayerViewState extends State<VideoPlayerView> {
+  final Floating _floating = Floating();
+
   VideoPlayerController? _controller;
   WebViewController? _webController;
   bool _useWebView = false;
@@ -295,7 +300,6 @@ $content
         widget.onAspectRatio?.call(ar);
       }
 
-      // Restore last position
       try {
         final prefs = await SharedPreferences.getInstance();
         final saved = prefs.getInt('ah_pos_${widget.videoId}') ?? 0;
@@ -312,13 +316,11 @@ $content
       });
       _hideLoaderDelayed();
 
-      // Autoplay unmuted, fallback muted
       try {
         await c.setVolume(1);
         await c.play();
         _update(() => _muted = false);
       } catch (_) {
-        // Autoplay blocked → try muted using setVolume(0)
         try {
           await c.setVolume(0);
           await c.play();
@@ -334,7 +336,6 @@ $content
         }
       }
 
-      // Format unsupported check (videoWidth == 0 after 2.2s)
       Timer(const Duration(milliseconds: 2200), () {
         if (!mounted) return;
         final ctrl = _controller;
@@ -399,7 +400,6 @@ $content
     final val = c.value;
     final pos = val.position;
     final dur = val.duration;
-    // ✅ DurationRange.end fix
     final buf = val.buffered.isNotEmpty ? val.buffered.last.end : Duration.zero;
 
     if (val.isInitialized && dur.inMilliseconds > 0) {
@@ -506,7 +506,6 @@ $content
   void _cycleSpeed() {
     _speedIdx = (_speedIdx + 1) % _speedList.length;
     final s = _speedList[_speedIdx];
-    // ✅ setPlaybackSpeed
     _controller?.setPlaybackSpeed(s);
     _update(() {});
     _showToast('Speed ${s}x');
@@ -516,7 +515,6 @@ $content
     final c = _controller;
     if (c == null) return;
     final newMuted = !(_muted || _mutedFallback);
-    // ✅ setVolume(0 / 1)
     c.setVolume(newMuted ? 0 : 1);
     _update(() {
       _muted = newMuted;
@@ -525,6 +523,35 @@ $content
         _showUnmuteChip = false;
       }
     });
+  }
+
+  // ===================== ✅ PIP ENTER =====================
+  Future<void> _enterPip() async {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) {
+      _showToast('Play video first to use PiP');
+      return;
+    }
+
+    if (_isFullscreen) _exitFullscreen();
+
+    try {
+      final available = await _floating.isPipAvailable;
+      if (!available) {
+        _showToast('PiP not supported on this device');
+        return;
+      }
+
+      final ar = c.value.aspectRatio;
+      final rational = (ar.isFinite && ar > 0.3 && ar < 4.0)
+          ? Rational((ar * 100).round(), 100)
+          : const Rational(16, 9);
+
+      await _floating.enable(ImmediatePiP(), aspectRatio: rational);
+    } catch (e) {
+      debugPrint('PiP enter error: $e');
+      _showToast('Could not enter PiP mode');
+    }
   }
 
   void _showToast(String msg) {
@@ -679,6 +706,18 @@ $content
   }
 
   Widget _buildPlayerCore({required bool isFullscreen}) {
+    // ✅ PiP mode: sirf video dikhao, koi controls/overlay nahi
+    if (widget.isPip) {
+      return Container(
+        color: Colors.black,
+        child: (_useWebView && _webController != null)
+            ? WebViewWidget(controller: _webController!)
+            : (_controller != null && _controller!.value.isInitialized)
+                ? _buildVideoLayer()
+                : const ColoredBox(color: Colors.black),
+      );
+    }
+
     return Container(
       color: Colors.black,
       child: Stack(
@@ -1051,9 +1090,8 @@ $content
                 ),
               ),
               const SizedBox(width: 4),
-              _iconBtn(Icons.picture_in_picture_alt, () {
-                _showToast('PiP not supported on this stream');
-              }),
+              // ✅ PiP button
+              _iconBtn(Icons.picture_in_picture_alt, _enterPip),
               _iconBtn(
                 _isFullscreen ? Icons.fullscreen_exit : Icons.fullscreen,
                 _toggleFullscreen,
