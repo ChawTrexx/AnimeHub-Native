@@ -14,6 +14,10 @@ class Api {
     'Content-Type': 'application/json',
   };
 
+  // ✅ 3 min pool cache (saare episodes + video_link)
+  static List<Video>? _cachedPool;
+  static DateTime? _cachedPoolTime;
+
   static List<Video> _parseList(String body) {
     final dynamic decoded = jsonDecode(body);
     if (decoded is! List) return [];
@@ -45,6 +49,47 @@ class Api {
     throw Exception('Failed to load videos');
   }
 
+  /// ✅ Watch screen ke liye poora pool (video_link ke saath) — Home jaisa local grouping
+  static Future<List<Video>> fetchAllEpisodesPool() async {
+    if (_cachedPool != null &&
+        _cachedPoolTime != null &&
+        DateTime.now().difference(_cachedPoolTime!) <
+            const Duration(minutes: 3)) {
+      return _cachedPool!;
+    }
+
+    const variants = [
+      'id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link',
+      'id,title,series_title,episode_number,views,thumbnail,created_at,video_link',
+      '*',
+    ];
+
+    for (final cols in variants) {
+      try {
+        final res = await http
+            .get(
+              Uri.parse(
+                '$_url/rest/v1/videos?select=$cols&order=created_at.desc&limit=1000',
+              ),
+              headers: _headers,
+            )
+            .timeout(const Duration(seconds: 20));
+        if (res.statusCode == 200) {
+          final list = _parseList(res.body);
+          _cachedPool = list;
+          _cachedPoolTime = DateTime.now();
+          return list;
+        }
+      } catch (_) {}
+    }
+    return [];
+  }
+
+  static void clearPoolCache() {
+    _cachedPool = null;
+    _cachedPoolTime = null;
+  }
+
   static Future<Video?> fetchVideoById(int id) async {
     try {
       final res = await http
@@ -61,15 +106,14 @@ class Api {
     }
   }
 
-  /// Core title: Season 01 / Season 1 hata kar broad search ke liye
   static String _coreTitle(String title) {
     return title
         .replaceAll(RegExp(r'\bseason\s*0*\d+\b', caseSensitive: false), '')
+        .replaceAll(RegExp(r'[\[\(].*?[\]\)]'), ' ')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
   }
 
-  /// Episodes fetch — full title + core title + broad fallback
   static Future<List<Video>> fetchEpisodesByBaseTitle(String baseTitle) async {
     final clean = baseTitle.trim();
     if (clean.isEmpty) return [];
@@ -85,16 +129,18 @@ class Api {
     for (final p in patterns) {
       final escaped =
           p.replaceAllMapped(RegExp(r'[\\*%_]'), (m) => '\\${m[0]}');
-      final encoded = Uri.encodeComponent('*$escaped*');
+      final pattern = '*$escaped*';
 
       final endpoints = <String>[
         '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
-            '&series_title=ilike.$encoded'
+            '&series_title=ilike.${Uri.encodeComponent(pattern)}'
             '&order=episode_number.asc.nullslast,created_at.asc',
         '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
-            '&series_title=ilike.$encoded&order=episode_number.asc,created_at.asc',
+            '&series_title=ilike.${Uri.encodeComponent(pattern)}'
+            '&order=episode_number.asc,created_at.asc',
         '$_url/rest/v1/videos?select=*'
-            '&series_title=ilike.$encoded&order=episode_number.asc,created_at.asc',
+            '&series_title=ilike.${Uri.encodeComponent(pattern)}'
+            '&order=episode_number.asc,created_at.asc',
       ];
 
       for (final endpoint in endpoints) {
@@ -112,7 +158,6 @@ class Api {
       if (found.isNotEmpty) break;
     }
 
-    // Fallback: exact match
     if (found.isEmpty) {
       try {
         final res = await http
@@ -132,7 +177,6 @@ class Api {
     }
 
     final list = found.values.toList();
-    // Sort by episode_number
     list.sort((a, b) {
       final da = a.episodeNumber ?? 999999;
       final db = b.episodeNumber ?? 999999;
