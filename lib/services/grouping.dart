@@ -21,12 +21,10 @@ class Grouping {
     r'[\[\(]\s*(?:hindi|english|eng|hin|japanese|jpn|sub|subbed|dub|dubbed|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*[\]\)]',
     caseSensitive: false,
   );
-
   static final RegExp _langDashRe = RegExp(
     r'\s*[-–—]\s*(?:hindi|english|eng|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*$',
     caseSensitive: false,
   );
-
   static final RegExp _langTrailRe = RegExp(
     r'\s+(?:hindi|english|eng|dual\s*audio|multi\s*audio)(?:\s*(?:dub|dubbed|sub|subbed|audio))?\s*$',
     caseSensitive: false,
@@ -78,6 +76,34 @@ class Grouping {
     }
     if (RegExp(r'(?:\s+[-–—]\s*|\s+)(?:subbed|sub)\s*$').hasMatch(src)) return 'sub';
     return 'default';
+  }
+
+  static String languageLabel(String lang) {
+    switch (lang) {
+      case 'hindi':
+        return 'Hindi Dub';
+      case 'english':
+        return 'English Dub';
+      case 'sub':
+        return 'Subbed';
+      case 'default':
+        return 'Default';
+      default:
+        return lang.isEmpty ? '' : '${lang[0].toUpperCase()}${lang.substring(1)}';
+    }
+  }
+
+  static String languageShort(String lang) {
+    switch (lang) {
+      case 'hindi':
+        return 'Hindi';
+      case 'english':
+        return 'Eng';
+      case 'sub':
+        return 'Sub';
+      default:
+        return lang.toUpperCase();
+    }
   }
 
   static String dubLabelText(String? lang) {
@@ -145,7 +171,6 @@ class Grouping {
         }
       }
 
-      // Unique by episode_number (web logic: Number(episode_number || 0))
       final Map<int, List<Video>> uniqueByEp = {};
       for (final ep in sortedEps) {
         final num = ep.episodeNumber ?? 0;
