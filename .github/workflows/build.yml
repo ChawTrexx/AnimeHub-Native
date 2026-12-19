@@ -42,11 +42,18 @@ jobs:
           print("Manifest updated")
           EOF
 
+      - name: Force minSdkVersion 21 in build.gradle
+        run: |
+          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle
+          sed -i 's/minSdkVersion 19/minSdkVersion 21/g' android/app/build.gradle
+          echo "Updated build.gradle:"
+          grep "minSdkVersion" android/app/build.gradle
+
       - name: Get dependencies
         run: flutter pub get
 
       - name: Build APK
-        run: flutter build apk --release --android-min-sdk-version 21
+        run: flutter build apk --release
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
