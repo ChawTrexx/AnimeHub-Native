@@ -14,7 +14,7 @@ class WatchScreen extends StatefulWidget {
 
 class _WatchScreenState extends State<WatchScreen> {
   Video? _current;
-  List<Video> _allLanguageEpisodes = [];
+  List<Video> _allSeriesEpisodes = [];
   List<Video> _visibleEpisodes = [];
   String? _selectedLang;
   List<String> _availableLangs = [];
@@ -31,60 +31,61 @@ class _WatchScreenState extends State<WatchScreen> {
     try {
       final current = await Api.fetchVideoById(widget.videoId);
       if (current == null) {
-        setState(() => _loading = false);
+        if (mounted) setState(() => _loading = false);
         return;
       }
 
-      final all = await Api.fetchAllVideos();
-      final baseKey = Grouping.makeGroupKey(current.seriesTitle);
-      final matching = all
-          .where((v) => Grouping.makeGroupKey(v.seriesTitle) == baseKey)
-          .toList();
+      final baseTitle = Grouping.getBaseTitle(current);
+      var episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
 
-      // Group by language
+      if (episodes.isEmpty) {
+        final all = await Api.fetchAllVideos();
+        final key = Grouping.makeGroupKey(current.seriesTitle);
+        episodes = all.where((v) => Grouping.makeGroupKey(v.seriesTitle) == key).toList();
+      }
+
+      // Strict filter
+      if (baseTitle.isNotEmpty && episodes.isNotEmpty) {
+        final btLower = baseTitle.toLowerCase();
+        final strict = episodes
+            .where((v) => Grouping.getBaseTitle(v).toLowerCase() == btLower)
+            .toList();
+        if (strict.isNotEmpty) episodes = strict;
+      }
+
+      // Ensure current video included
+      if (!episodes.any((e) => e.id == current.id)) {
+        episodes.insert(0, current);
+      }
+
       final Map<String, List<Video>> byLang = {};
-      for (final v in matching) {
-        final lang = _detectLang(v);
+      for (final v in episodes) {
+        final lang = Grouping.detectLanguage(v);
         byLang.putIfAbsent(lang, () => []).add(v);
       }
 
-      final langs = byLang.keys.toList()..sort();
-
-      // Find which lang current belongs to
-      String? currentLang;
-      for (final entry in byLang.entries) {
-        if (entry.value.any((v) => v.id == current.id)) {
-          currentLang = entry.key;
-          break;
-        }
-      }
+      final currentLang = Grouping.detectLanguage(current);
+      final selected = byLang.containsKey(currentLang)
+          ? currentLang
+          : (byLang.containsKey('default')
+              ? 'default'
+              : byLang.keys.first);
 
       if (!mounted) return;
       setState(() {
         _current = current;
-        _allLanguageEpisodes = matching;
-        _availableLangs = langs;
-        _selectedLang = currentLang ?? (langs.isNotEmpty ? langs.first : null);
-        _visibleEpisodes = _sortEpisodes(byLang[_selectedLang] ?? matching);
+        _allSeriesEpisodes = episodes;
+        _availableLangs = byLang.keys.toList()..sort();
+        _selectedLang = selected;
+        _visibleEpisodes = _sortEpisodes(byLang[selected] ?? episodes);
         _loading = false;
       });
+
+      Api.incrementViews(current.id);
     } catch (e) {
-      if (!mounted) return;
-      setState(() => _loading = false);
+      debugPrint('WatchScreen load error: $e');
+      if (mounted) setState(() => _loading = false);
     }
-  }
-
-  String _detectLang(Video v) {
-    final explicit = (v.language ?? '').toLowerCase();
-    if (explicit.contains('hindi')) return 'hindi';
-    if (explicit.contains('english') || explicit.contains('eng')) return 'english';
-    if (explicit.contains('sub')) return 'sub';
-
-    final s = (v.seriesTitle).toLowerCase();
-    if (RegExp(r'[\[\(]\s*(hindi|hin)').hasMatch(s)) return 'hindi';
-    if (RegExp(r'[\[\(]\s*(english|eng)').hasMatch(s)) return 'english';
-    if (RegExp(r'[\[\(]\s*sub').hasMatch(s)) return 'sub';
-    return 'default';
   }
 
   List<Video> _sortEpisodes(List<Video> list) {
@@ -111,34 +112,22 @@ class _WatchScreenState extends State<WatchScreen> {
     }
   }
 
-  String _langShort(String lang) {
-    switch (lang) {
-      case 'hindi':
-        return 'Hindi';
-      case 'english':
-        return 'Eng';
-      case 'sub':
-        return 'Sub';
-      default:
-        return lang.toUpperCase();
-    }
-  }
-
   void _changeLang(String lang) {
-    final matching = _allLanguageEpisodes
-        .where((v) => _detectLang(v) == lang)
+    final matching = _allSeriesEpisodes
+        .where((v) => Grouping.detectLanguage(v) == lang)
         .toList();
     final sorted = _sortEpisodes(matching);
     if (sorted.isEmpty) return;
 
-    // Try to keep same episode number
     final currentEp = _current?.episodeNumber;
     Video? target;
     if (currentEp != null) {
-      target = sorted.cast<Video?>().firstWhere(
-            (v) => v?.episodeNumber == currentEp,
-            orElse: () => null,
-          );
+      for (final v in sorted) {
+        if (v.episodeNumber == currentEp) {
+          target = v;
+          break;
+        }
+      }
     }
     target ??= sorted.first;
 
@@ -175,8 +164,7 @@ class _WatchScreenState extends State<WatchScreen> {
     if (_loading) {
       return const Scaffold(
         backgroundColor: Color(0xFF0c0f16),
-        body: Center(
-            child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
+        body: Center(child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
       );
     }
 
@@ -185,8 +173,7 @@ class _WatchScreenState extends State<WatchScreen> {
         backgroundColor: const Color(0xFF0c0f16),
         appBar: AppBar(backgroundColor: const Color(0xF209090b)),
         body: const Center(
-          child: Text('Episode not found',
-              style: TextStyle(color: Colors.white)),
+          child: Text('Episode not found', style: TextStyle(color: Colors.white)),
         ),
       );
     }
@@ -213,19 +200,61 @@ class _WatchScreenState extends State<WatchScreen> {
             aspectRatio: 16 / 9,
             child: Container(
               color: Colors.black,
-              child: _current!.videoUrl != null &&
-                      _current!.videoUrl!.isNotEmpty
+              child: (_current!.videoUrl != null && _current!.videoUrl!.trim().isNotEmpty)
                   ? VideoPlayerView(
                       key: ValueKey(_current!.id),
-                      url: _current!.videoUrl!,
+                      rawUrl: _current!.videoUrl!,
+                      videoId: _current!.id,
                       onEnded: _nextEpisode,
+                      onNext: _nextEpisode,
                     )
                   : const Center(
-                      child: Text('No video URL available',
-                          style: TextStyle(color: Colors.white70)),
+                      child: Padding(
+                        padding: EdgeInsets.all(16),
+                        child: Text(
+                          'Is episode ka video link missing hai (video_link empty)',
+                          style: TextStyle(color: Colors.white70, fontSize: 13),
+                          textAlign: TextAlign.center,
+                        ),
+                      ),
                     ),
             ),
           ),
+
+          // Language switcher (agar multiple languages available hain)
+          if (_availableLangs.length >= 2)
+            Container(
+              padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+              color: const Color(0xFF141923),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _availableLangs.map((lang) {
+                  final active = lang == _selectedLang;
+                  return GestureDetector(
+                    onTap: () => _changeLang(lang),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: active ? const Color(0xFFf4b41a) : const Color(0xFF1c2230),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: active ? const Color(0xFFf4b41a) : Colors.white12,
+                        ),
+                      ),
+                      child: Text(
+                        _langLabel(lang),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: active ? const Color(0xFF0c0f16) : Colors.white,
+                        ),
+                      ),
+                    ),
+                  );
+                }).toList(),
+              ),
+            ),
 
           // Header
           Container(
@@ -257,8 +286,7 @@ class _WatchScreenState extends State<WatchScreen> {
                     const Spacer(),
                     if (_current!.episodeNumber != null)
                       Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
                           color: const Color(0x26f4b41a),
                           borderRadius: BorderRadius.circular(4),
@@ -345,8 +373,7 @@ class _WatchScreenState extends State<WatchScreen> {
                               color: Colors.white)),
                       const SizedBox(width: 10),
                       Container(
-                        padding: const EdgeInsets.symmetric(
-                            horizontal: 8, vertical: 3),
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
                           color: Colors.white10,
                           borderRadius: BorderRadius.circular(6),
@@ -361,8 +388,8 @@ class _WatchScreenState extends State<WatchScreen> {
                       ),
                       const Spacer(),
                       GestureDetector(
-                        onTap: () => setState(
-                            () => _showEpisodeNames = !_showEpisodeNames),
+                        onTap: () =>
+                            setState(() => _showEpisodeNames = !_showEpisodeNames),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 10, vertical: 6),
@@ -473,9 +500,7 @@ class _WatchScreenState extends State<WatchScreen> {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(
-            color: active
-                ? const Color(0x26f4b41a)
-                : const Color(0xFF1c2230),
+            color: active ? const Color(0x26f4b41a) : const Color(0xFF1c2230),
             borderRadius: BorderRadius.circular(10),
             border: Border.all(
               color: active ? const Color(0x8Cf4b41a) : Colors.white12,
@@ -488,8 +513,7 @@ class _WatchScreenState extends State<WatchScreen> {
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w800,
-                  color:
-                      active ? const Color(0xFFf4b41a) : Colors.white70,
+                  color: active ? const Color(0xFFf4b41a) : Colors.white70,
                 ),
               ),
               const SizedBox(width: 10),
