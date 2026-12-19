@@ -67,7 +67,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   int _speedIdx = 0;
   static const List<double> _speedList = [1, 1.25, 1.5, 1.75, 2, 0.75];
   bool _muted = false;
-  bool _autoPipEnabled = false; // ✅ auto PiP state
+  bool _autoPipEnabled = false;
 
   bool _dragging = false;
   double _dragFraction = 0;
@@ -120,26 +120,31 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     return const Rational(16, 9);
   }
 
-  // ✅ Auto PiP on minimize (Home / switch app)
+  // ✅ floating v6: auto PiP on minimize
   Future<void> _setAutoPip(bool enable) async {
-    if (_useWebView) return; // WebView / iframe me native PiP support nahi
+    if (_useWebView) return;
+
     try {
       if (enable) {
         if (_autoPipEnabled) return;
+
         final avail = await _floating.isPipAvailable;
         if (!avail) return;
+
+        final currentStatus = await _floating.pipStatus;
+        if (currentStatus == PiPStatus.enabled) return;
+
         await _floating.enable(
-          PipOnUserLeaveHint(),
-          aspectRatio: _playerRational(),
+          OnLeavePiP(aspectRatio: _playerRational()),
         );
         _autoPipEnabled = true;
       } else {
         if (!_autoPipEnabled) return;
-        await _floating.disable();
+        await _floating.cancelOnLeavePiP();
         _autoPipEnabled = false;
       }
     } catch (e) {
-      debugPrint('Auto PiP config error: $e');
+      debugPrint('Auto PiP error: $e');
     }
   }
 
@@ -354,7 +359,7 @@ $content
         await c.setVolume(1);
         await c.play();
         _update(() => _muted = false);
-        await _setAutoPip(true); // ✅ play hote hi auto-PiP arm
+        await _setAutoPip(true);
       } catch (_) {
         try {
           await c.setVolume(0);
@@ -446,14 +451,14 @@ $content
           _showBigPlay = false;
         });
         _scheduleHide();
-        _setAutoPip(true); // ✅ resume/play par auto PiP on
+        _setAutoPip(true);
       } else if (_isPlaying && !val.isPlaying) {
         _update(() {
           _isPlaying = false;
           if (!val.isCompleted && val.isInitialized) _showBigPlay = true;
         });
         _hideTimer?.cancel();
-        _setAutoPip(false); // ✅ pause par auto PiP off
+        _setAutoPip(false);
       }
     }
 
@@ -567,8 +572,13 @@ $content
     });
   }
 
-  // ===================== ✅ MANUAL PIP BUTTON =====================
+  // ✅ Manual PiP button: ImmediatePiP
   Future<void> _enterPip() async {
+    if (_useWebView) {
+      _showToast('PiP not supported for this stream');
+      return;
+    }
+
     final c = _controller;
     if (c == null || !c.value.isInitialized) {
       _showToast('Play video first to use PiP');
@@ -586,8 +596,7 @@ $content
 
       _autoPipEnabled = false;
       await _floating.enable(
-        ImmediatePiP(),
-        aspectRatio: _playerRational(),
+        ImmediatePiP(aspectRatio: _playerRational()),
       );
     } catch (e) {
       debugPrint('PiP enter error: $e');
