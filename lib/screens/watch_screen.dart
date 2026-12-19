@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../models/video.dart';
 import '../services/api.dart';
 import '../services/grouping.dart';
+import '../services/watchlist_service.dart';
 import '../widgets/video_player_view.dart';
 
 class WatchScreen extends StatefulWidget {
@@ -35,16 +36,20 @@ class _WatchScreenState extends State<WatchScreen> {
         return;
       }
 
+      // ✅ Watched history me save karo
+      await WatchlistService.saveWatchedToLocal(current);
+
       final baseTitle = Grouping.getBaseTitle(current);
       var episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
 
       if (episodes.isEmpty) {
         final all = await Api.fetchAllVideos();
         final key = Grouping.makeGroupKey(current.seriesTitle);
-        episodes = all.where((v) => Grouping.makeGroupKey(v.seriesTitle) == key).toList();
+        episodes =
+            all.where((v) => Grouping.makeGroupKey(v.seriesTitle) == key).toList();
       }
 
-      // Strict filter
+      // Strict filter: same base title hi rakho
       if (baseTitle.isNotEmpty && episodes.isNotEmpty) {
         final btLower = baseTitle.toLowerCase();
         final strict = episodes
@@ -53,7 +58,7 @@ class _WatchScreenState extends State<WatchScreen> {
         if (strict.isNotEmpty) episodes = strict;
       }
 
-      // Ensure current video included
+      // Current video list me ensure karo
       if (!episodes.any((e) => e.id == current.id)) {
         episodes.insert(0, current);
       }
@@ -81,6 +86,7 @@ class _WatchScreenState extends State<WatchScreen> {
         _loading = false;
       });
 
+      // Views increment (fire & forget)
       Api.incrementViews(current.id);
     } catch (e) {
       debugPrint('WatchScreen load error: $e');
@@ -131,6 +137,10 @@ class _WatchScreenState extends State<WatchScreen> {
     }
     target ??= sorted.first;
 
+    // ✅ Naya episode watched me save karo
+    WatchlistService.saveWatchedToLocal(target);
+    Api.incrementViews(target.id);
+
     setState(() {
       _selectedLang = lang;
       _current = target;
@@ -139,6 +149,9 @@ class _WatchScreenState extends State<WatchScreen> {
   }
 
   void _playEpisode(Video v) {
+    // ✅ Episode switch par watched save karo
+    WatchlistService.saveWatchedToLocal(v);
+    Api.incrementViews(v.id);
     setState(() => _current = v);
   }
 
@@ -200,7 +213,8 @@ class _WatchScreenState extends State<WatchScreen> {
             aspectRatio: 16 / 9,
             child: Container(
               color: Colors.black,
-              child: (_current!.videoUrl != null && _current!.videoUrl!.trim().isNotEmpty)
+              child: (_current!.videoUrl != null &&
+                      _current!.videoUrl!.trim().isNotEmpty)
                   ? VideoPlayerView(
                       key: ValueKey(_current!.id),
                       rawUrl: _current!.videoUrl!,
@@ -221,7 +235,7 @@ class _WatchScreenState extends State<WatchScreen> {
             ),
           ),
 
-          // Language switcher (agar multiple languages available hain)
+          // Language switcher
           if (_availableLangs.length >= 2)
             Container(
               padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
@@ -234,12 +248,17 @@ class _WatchScreenState extends State<WatchScreen> {
                   return GestureDetector(
                     onTap: () => _changeLang(lang),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 6),
                       decoration: BoxDecoration(
-                        color: active ? const Color(0xFFf4b41a) : const Color(0xFF1c2230),
+                        color: active
+                            ? const Color(0xFFf4b41a)
+                            : const Color(0xFF1c2230),
                         borderRadius: BorderRadius.circular(8),
                         border: Border.all(
-                          color: active ? const Color(0xFFf4b41a) : Colors.white12,
+                          color: active
+                              ? const Color(0xFFf4b41a)
+                              : Colors.white12,
                         ),
                       ),
                       child: Text(
@@ -247,7 +266,9 @@ class _WatchScreenState extends State<WatchScreen> {
                         style: TextStyle(
                           fontSize: 12,
                           fontWeight: FontWeight.w700,
-                          color: active ? const Color(0xFF0c0f16) : Colors.white,
+                          color: active
+                              ? const Color(0xFF0c0f16)
+                              : Colors.white,
                         ),
                       ),
                     ),
@@ -277,16 +298,20 @@ class _WatchScreenState extends State<WatchScreen> {
                       ),
                     ),
                     const SizedBox(width: 6),
-                    const Text('NOW STREAMING',
-                        style: TextStyle(
-                            fontSize: 10,
-                            fontWeight: FontWeight.w700,
-                            color: Color(0xFFf4b41a),
-                            letterSpacing: 1.5)),
+                    const Text(
+                      'NOW STREAMING',
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w700,
+                        color: Color(0xFFf4b41a),
+                        letterSpacing: 1.5,
+                      ),
+                    ),
                     const Spacer(),
                     if (_current!.episodeNumber != null)
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
                           color: const Color(0x26f4b41a),
                           borderRadius: BorderRadius.circular(4),
@@ -295,10 +320,11 @@ class _WatchScreenState extends State<WatchScreen> {
                         child: Text(
                           'EP ${_current!.episodeNumber}',
                           style: const TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.w800,
-                              color: Color(0xFFf4b41a),
-                              letterSpacing: 1),
+                            fontSize: 10,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFFf4b41a),
+                            letterSpacing: 1,
+                          ),
                         ),
                       ),
                   ],
@@ -366,14 +392,18 @@ class _WatchScreenState extends State<WatchScreen> {
                         ),
                       ),
                       const SizedBox(width: 8),
-                      const Text('Episodes',
-                          style: TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w800,
-                              color: Colors.white)),
+                      const Text(
+                        'Episodes',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                        ),
+                      ),
                       const SizedBox(width: 10),
                       Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 3),
                         decoration: BoxDecoration(
                           color: Colors.white10,
                           borderRadius: BorderRadius.circular(6),
@@ -381,15 +411,16 @@ class _WatchScreenState extends State<WatchScreen> {
                         child: Text(
                           '${_visibleEpisodes.length} aired',
                           style: const TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white70),
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: Colors.white70,
+                          ),
                         ),
                       ),
                       const Spacer(),
                       GestureDetector(
-                        onTap: () =>
-                            setState(() => _showEpisodeNames = !_showEpisodeNames),
+                        onTap: () => setState(
+                            () => _showEpisodeNames = !_showEpisodeNames),
                         child: Container(
                           padding: const EdgeInsets.symmetric(
                               horizontal: 10, vertical: 6),
@@ -401,9 +432,10 @@ class _WatchScreenState extends State<WatchScreen> {
                           child: Text(
                             _showEpisodeNames ? 'Grid' : 'Names',
                             style: const TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                color: Colors.white),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600,
+                              color: Colors.white,
+                            ),
                           ),
                         ),
                       ),
