@@ -141,6 +141,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
+  // ✅ Dropbox direct stream fix + URL normalization
   String _normalizeUrl(String input) {
     final s = input.trim();
     if (s.isEmpty) return '';
@@ -148,11 +149,18 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     try {
       final uri = Uri.parse(s);
       if (uri.scheme != 'http' && uri.scheme != 'https') return '';
-      if (uri.host.endsWith('dropbox.com')) {
+
+      if (uri.host.contains('dropbox.com')) {
         final params = Map<String, String>.from(uri.queryParameters);
-        params['raw'] = '1';
+        params.remove('st'); // expired token hatao
         params.remove('dl');
-        return uri.replace(queryParameters: params).toString();
+        params['raw'] = '1';
+        return uri
+            .replace(
+              host: 'dl.dropboxusercontent.com',
+              queryParameters: params,
+            )
+            .toString();
       }
       return uri.toString();
     } catch (_) {
@@ -205,7 +213,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       return;
     }
 
-    // Iframe HTML direct pass
     if (raw.toLowerCase().startsWith('<iframe')) {
       var iframe = raw;
       if (!iframe.toLowerCase().contains('allow=')) {
@@ -229,8 +236,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
     _normalizedUrl = normalized;
 
-    // Embed URLs -> WebView iframe only
-    // Direct media URLs -> Native Flutter player only (NO WebView <video>)
     if (_isEmbedUrl(normalized)) {
       await _startWebViewUrl(normalized);
     } else {
@@ -286,7 +291,6 @@ $content
     });
   }
 
-  // ✅ Sirf iframe embed ke liye — <video controls autoplay playsinline> hata diya
   Future<void> _startWebViewUrl(String url) async {
     _webController = await _createWebController();
     final content =
