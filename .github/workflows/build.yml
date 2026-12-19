@@ -37,6 +37,8 @@ jobs:
               content = content.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
           if 'usesCleartextTraffic' not in content:
               content = content.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
+          if 'supportsPictureInPicture' not in content:
+              content = content.replace('android:exported="true"', 'android:exported="true" android:supportsPictureInPicture="true"', 1)
           with open(path, 'w') as f:
               f.write(content)
           print("Manifest updated")
@@ -51,6 +53,10 @@ jobs:
 
       - name: Get dependencies
         run: flutter pub get
+
+      # ✅ Generate launcher icons
+      - name: Generate app launcher icons
+        run: dart run flutter_launcher_icons
 
       - name: Build APK
         run: flutter build apk --release
