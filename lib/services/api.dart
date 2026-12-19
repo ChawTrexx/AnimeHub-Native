@@ -23,14 +23,12 @@ class Api {
         .toList();
   }
 
-  /// Home list — lightweight + multi-fallback (fixes 400 if `language` column missing)
   static Future<List<Video>> fetchHomeVideos() async {
     const variants = [
       'id,title,series_title,episode_number,views,thumbnail,created_at,language',
       'id,title,series_title,episode_number,views,thumbnail,created_at',
       '*',
     ];
-
     for (final cols in variants) {
       try {
         final res = await http
@@ -41,19 +39,12 @@ class Api {
               headers: _headers,
             )
             .timeout(const Duration(seconds: 20));
-
-        if (res.statusCode == 200) {
-          return _parseList(res.body);
-        }
-      } catch (_) {
-        // try next variant
-      }
+        if (res.statusCode == 200) return _parseList(res.body);
+      } catch (_) {}
     }
-
     throw Exception('Failed to load videos');
   }
 
-  /// Single video by id (includes video_link + description)
   static Future<Video?> fetchVideoById(int id) async {
     try {
       final res = await http
@@ -62,7 +53,6 @@ class Api {
             headers: _headers,
           )
           .timeout(const Duration(seconds: 15));
-
       if (res.statusCode != 200) return null;
       final list = _parseList(res.body);
       return list.isEmpty ? null : list.first;
@@ -71,61 +61,94 @@ class Api {
     }
   }
 
-  /// Episodes by base title — web watch.js style (3 strategies, always keeps video_link)
+  /// Core title: Season 01 / Season 1 hata kar broad search ke liye
+  static String _coreTitle(String title) {
+    return title
+        .replaceAll(RegExp(r'\bseason\s*0*\d+\b', caseSensitive: false), '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+  }
+
+  /// Episodes fetch — full title + core title + broad fallback
   static Future<List<Video>> fetchEpisodesByBaseTitle(String baseTitle) async {
     final clean = baseTitle.trim();
     if (clean.isEmpty) return [];
 
-    // Escape PostgREST ilike special chars
-    final escaped =
-        clean.replaceAllMapped(RegExp(r'[\\*%_]'), (m) => '\\${m[0]}');
-    final pattern = Uri.encodeComponent('*$escaped*');
-
-    final attempts = <String>[
-      // Strategy 1: full columns incl. video_link + language
-      '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
-          '&series_title=ilike.$pattern'
-          '&order=episode_number.asc.nullslast,created_at.asc',
-      // Strategy 2: without language
-      '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,video_link'
-          '&series_title=ilike.$pattern'
-          '&order=episode_number.asc.nullslast,created_at.asc',
-      // Strategy 3: without nullslast
-      '$_url/rest/v1/videos?select=*'
-          '&series_title=ilike.$pattern'
-          '&order=episode_number.asc,created_at.asc',
-      // Strategy 4: exact match
-      '$_url/rest/v1/videos?select=*'
-          '&series_title=eq.${Uri.encodeComponent(clean)}'
-          '&order=episode_number.asc,created_at.asc',
+    final core = _coreTitle(clean);
+    final patterns = <String>[
+      clean,
+      if (core.isNotEmpty && core.toLowerCase() != clean.toLowerCase()) core,
     ];
 
-    for (final endpoint in attempts) {
-      try {
-        final res = await http
-            .get(Uri.parse(endpoint), headers: _headers)
-            .timeout(const Duration(seconds: 15));
+    final Map<int, Video> found = {};
 
-        if (res.statusCode == 200) {
-          final list = _parseList(res.body);
-          if (list.isNotEmpty) return list;
-        }
-      } catch (_) {
-        // try next
+    for (final p in patterns) {
+      final escaped =
+          p.replaceAllMapped(RegExp(r'[\\*%_]'), (m) => '\\${m[0]}');
+      final encoded = Uri.encodeComponent('*$escaped*');
+
+      final endpoints = <String>[
+        '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
+            '&series_title=ilike.$encoded'
+            '&order=episode_number.asc.nullslast,created_at.asc',
+        '$_url/rest/v1/videos?select=id,title,series_title,episode_number,views,thumbnail,created_at,language,video_link'
+            '&series_title=ilike.$encoded&order=episode_number.asc,created_at.asc',
+        '$_url/rest/v1/videos?select=*'
+            '&series_title=ilike.$encoded&order=episode_number.asc,created_at.asc',
+      ];
+
+      for (final endpoint in endpoints) {
+        try {
+          final res = await http
+              .get(Uri.parse(endpoint), headers: _headers)
+              .timeout(const Duration(seconds: 15));
+          if (res.statusCode == 200) {
+            final list = _parseList(res.body);
+            for (final v in list) found[v.id] = v;
+            if (found.isNotEmpty) break;
+          }
+        } catch (_) {}
       }
+      if (found.isNotEmpty) break;
     }
 
-    return [];
+    // Fallback: exact match
+    if (found.isEmpty) {
+      try {
+        final res = await http
+            .get(
+              Uri.parse(
+                '$_url/rest/v1/videos?select=*'
+                '&series_title=eq.${Uri.encodeComponent(clean)}'
+                '&order=episode_number.asc,created_at.asc',
+              ),
+              headers: _headers,
+            )
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode == 200) {
+          for (final v in _parseList(res.body)) found[v.id] = v;
+        }
+      } catch (_) {}
+    }
+
+    final list = found.values.toList();
+    // Sort by episode_number
+    list.sort((a, b) {
+      final da = a.episodeNumber ?? 999999;
+      final db = b.episodeNumber ?? 999999;
+      if (da != db) return da.compareTo(db);
+      return (a.createdAt?.millisecondsSinceEpoch ?? 0)
+          .compareTo(b.createdAt?.millisecondsSinceEpoch ?? 0);
+    });
+    return list;
   }
 
-  /// Recommended ("More Like This") — views desc with fallback
   static Future<List<Video>> fetchRecommendedVideos() async {
     const variants = [
       'id,title,series_title,episode_number,thumbnail,views,created_at,language',
       'id,title,series_title,episode_number,thumbnail,views,created_at',
       '*',
     ];
-
     for (final cols in variants) {
       try {
         final res = await http
@@ -136,13 +159,8 @@ class Api {
               headers: _headers,
             )
             .timeout(const Duration(seconds: 15));
-
-        if (res.statusCode == 200) {
-          return _parseList(res.body);
-        }
-      } catch (_) {
-        // next
-      }
+        if (res.statusCode == 200) return _parseList(res.body);
+      } catch (_) {}
     }
     return [];
   }
@@ -170,7 +188,6 @@ class Api {
             headers: _headers,
           )
           .timeout(const Duration(seconds: 12));
-
       if (res.statusCode != 200) return [];
       final dynamic decoded = jsonDecode(res.body);
       if (decoded is! List) return [];
