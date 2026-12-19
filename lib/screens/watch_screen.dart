@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/material.dart';
+import 'package:floating/floating.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -41,6 +43,8 @@ class _RecSeries {
 }
 
 class _WatchScreenState extends State<WatchScreen> {
+  final GlobalKey _playerKey = GlobalKey();   // ✅ preserve video state in PiP
+
   late int _currentVideoId = widget.videoId;
   Video? _current;
   List<Video> _allSeriesEpisodes = [];
@@ -65,15 +69,27 @@ class _WatchScreenState extends State<WatchScreen> {
 
   double _playerAR = 16 / 9;
 
+  bool _isPip = false;
+  StreamSubscription<PiPStatus>? _pipSub;
+
   @override
   void initState() {
     super.initState();
     _initUserName();
     _load();
+
+    // ✅ PiP status listen
+    _pipSub = Floating().pipStatusStream.listen((status) {
+      final pip = status == PiPStatus.enabled;
+      if (mounted && pip != _isPip) {
+        setState(() => _isPip = pip);
+      }
+    });
   }
 
   @override
   void dispose() {
+    _pipSub?.cancel();
     _commentController.dispose();
     super.dispose();
   }
@@ -368,6 +384,35 @@ class _WatchScreenState extends State<WatchScreen> {
         ? _current!.seriesTitle
         : _current!.title;
 
+    // ✅ PiP mode me sirf video wala minimal UI
+    if (_isPip) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Center(
+          child: VideoPlayerView(
+            key: _playerKey,
+            isPip: true,
+            rawUrl: _current!.videoUrl ?? '',
+            videoId: _current!.id,
+            availableLangs: _availableLangs,
+            selectedLang: _selectedLang,
+            onSelectLang: _changeLang,
+            onNext: _nextEpisode,
+            onEnded: _nextEpisode,
+            onAspectRatio: (ar) {
+              if (mounted &&
+                  ar.isFinite &&
+                  ar >= 0.4 &&
+                  ar <= 3.2 &&
+                  (ar - _playerAR).abs() > 0.02) {
+                setState(() => _playerAR = ar);
+              }
+            },
+          ),
+        ),
+      );
+    }
+
     return Scaffold(
       backgroundColor: const Color(0xFF0b0c10),
       appBar: AppBar(
@@ -409,7 +454,7 @@ class _WatchScreenState extends State<WatchScreen> {
             child: ListView(
               padding: EdgeInsets.zero,
               children: [
-                // ===== COMPACT PLAYER STAGE (Web CSS aspect-ratio match) =====
+                // ===== COMPACT PLAYER STAGE =====
                 Container(
                   width: double.infinity,
                   decoration: const BoxDecoration(
@@ -434,7 +479,8 @@ class _WatchScreenState extends State<WatchScreen> {
                         width: maxW,
                         height: targetH,
                         child: VideoPlayerView(
-                          key: ValueKey(_current!.id),
+                          key: _playerKey,   // ✅ same key, state preserve
+                          isPip: false,
                           rawUrl: _current!.videoUrl ?? '',
                           videoId: _current!.id,
                           availableLangs: _availableLangs,
