@@ -35,7 +35,6 @@ class Video {
       title: (json['title'] ?? json['series_title'] ?? 'Untitled').toString(),
       description: json['description']?.toString(),
       thumbnail: json['thumbnail']?.toString(),
-      // ✅ Supabase column is video_link!
       videoUrl: (json['video_link'] ??
               json['video_url'] ??
               json['url'] ??
