@@ -13,7 +13,7 @@ dependencies:
   cached_network_image: ^3.3.1
   flutter_cache_manager: ^3.3.1
   video_player: ^2.8.2
-  floating: ^6.0.0          # ✅ PiP support (Android)
+  floating: ^6.0.0
   webview_flutter: ^4.5.0
   webview_flutter_android: ^3.16.3
   share_plus: ^7.2.1
@@ -25,6 +25,14 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^3.0.1
+  flutter_launcher_icons: ^0.13.1   # ✅ Logo generator
 
 flutter:
   uses-material-design: true
+
+# ✅ Logo configuration
+flutter_launcher_icons:
+  android: true
+  ios: false
+  image_path: "Logo.png"   # 🔁 apni image ke path/naam se match karo
+  min_sdk_android: 21
