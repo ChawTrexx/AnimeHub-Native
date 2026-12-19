@@ -24,18 +24,26 @@ class Video {
   });
 
   factory Video.fromJson(Map<String, dynamic> json) {
+    final rawEp = json['episode_number'];
+    int? ep;
+    if (rawEp is int) ep = rawEp;
+    if (rawEp is String) ep = int.tryParse(rawEp);
+
     return Video(
-      id: json['id'] ?? 0,
-      seriesTitle: json['series_title'] ?? json['title'] ?? 'Untitled',
-      title: json['title'] ?? json['series_title'] ?? 'Untitled',
-      description: json['description'],
-      thumbnail: json['thumbnail'],
-      videoUrl: json['video_url'] ?? json['url'] ?? json['embed_url'],
-      language: json['language'],
-      episodeNumber: json['episode_number'] != null
-          ? int.tryParse(json['episode_number'].toString())
-          : null,
-      views: int.tryParse(json['views']?.toString() ?? '0') ?? 0,
+      id: int.tryParse('${json['id']}') ?? 0,
+      seriesTitle: (json['series_title'] ?? json['title'] ?? 'Untitled').toString(),
+      title: (json['title'] ?? json['series_title'] ?? 'Untitled').toString(),
+      description: json['description']?.toString(),
+      thumbnail: json['thumbnail']?.toString(),
+      // ✅ Supabase column is video_link!
+      videoUrl: (json['video_link'] ??
+              json['video_url'] ??
+              json['url'] ??
+              json['embed_url'])
+          ?.toString(),
+      language: json['language']?.toString() ?? json['lang']?.toString(),
+      episodeNumber: ep,
+      views: int.tryParse('${json['views'] ?? 0}') ?? 0,
       createdAt: json['created_at'] != null
           ? DateTime.tryParse(json['created_at'].toString())
           : null,
