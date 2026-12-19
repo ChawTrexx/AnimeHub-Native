@@ -114,7 +114,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       return;
     }
 
-    // Case 1: video_link me raw <iframe> HTML hai
     if (raw.toLowerCase().startsWith('<iframe')) {
       var iframe = raw;
       if (!iframe.toLowerCase().contains('allow=')) {
@@ -138,11 +137,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
     _normalizedUrl = normalized;
 
-    // Case 2: direct video file (.mp4/.mkv/.m3u8) -> ExoPlayer
     if (_isDirectMediaUrl(normalized) && !_isEmbedUrl(normalized)) {
       await _startNativePlayer(normalized);
     } else {
-      // Case 3: embed/iframe URL -> WebView
       await _startWebViewUrl(normalized);
     }
   }
@@ -186,7 +183,7 @@ $content
       final android = controller.platform as AndroidWebViewController;
       try {
         await android.setMediaPlaybackRequiresUserGesture(false);
-        await android.setMixedContentMode(AndroidMixedContentMode.alwaysAllow);
+        // ❌ setMixedContentMode 3.16.3 me nahi hai, isliye remove kiya
       } catch (_) {}
     }
     return controller;
@@ -308,7 +305,8 @@ $content
                   const SizedBox(width: 8),
                   OutlinedButton(
                     onPressed: () => _startWebViewUrl(_normalizedUrl),
-                    child: const Text('WebView', style: TextStyle(color: Colors.white)),
+                    child: const Text('WebView',
+                        style: TextStyle(color: Colors.white)),
                   ),
                 ],
               ],
@@ -321,7 +319,8 @@ $content
     if (_loading) {
       return const ColoredBox(
         color: Colors.black,
-        child: Center(child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
+        child: Center(
+            child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
       );
     }
 
@@ -333,7 +332,8 @@ $content
     if (c == null || !c.value.isInitialized) {
       return const ColoredBox(
         color: Colors.black,
-        child: Center(child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
+        child: Center(
+            child: CircularProgressIndicator(color: Color(0xFFf4b41a))),
       );
     }
 
@@ -371,7 +371,9 @@ $content
                         children: [
                           IconButton(
                             icon: Icon(
-                              c.value.isPlaying ? Icons.pause : Icons.play_arrow,
+                              c.value.isPlaying
+                                  ? Icons.pause
+                                  : Icons.play_arrow,
                               color: Colors.white,
                             ),
                             onPressed: () {
@@ -381,16 +383,19 @@ $content
                           ),
                           Text(
                             '${_fmt(c.value.position)} / ${_fmt(c.value.duration)}',
-                            style: const TextStyle(color: Colors.white, fontSize: 12),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 12),
                           ),
                           const Spacer(),
                           if (widget.onNext != null)
                             IconButton(
-                              icon: const Icon(Icons.skip_next, color: Colors.white),
+                              icon: const Icon(Icons.skip_next,
+                                  color: Colors.white),
                               onPressed: widget.onNext,
                             ),
                           IconButton(
-                            icon: const Icon(Icons.language, color: Colors.white70, size: 18),
+                            icon: const Icon(Icons.language,
+                                color: Colors.white70, size: 18),
                             tooltip: 'WebView Player',
                             onPressed: () => _startWebViewUrl(_normalizedUrl),
                           ),
