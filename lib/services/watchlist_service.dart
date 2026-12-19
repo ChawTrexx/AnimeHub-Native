@@ -19,12 +19,8 @@ class WatchlistService {
     return {...manual, ...watched}.toList();
   }
 
-  static Future<void> saveManualList(List<String> list) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(myListKey, [...{...list}]);
-  }
-
   static Future<void> toggleMyList(String title) async {
+    final prefs = await SharedPreferences.getInstance();
     final manual = await _readArray(myListKey);
     final targetKey = Grouping.makeGroupKey(title).toLowerCase();
     final exists = manual.any((t) => Grouping.makeGroupKey(t).toLowerCase() == targetKey);
@@ -33,7 +29,7 @@ class WatchlistService {
     } else {
       manual.insert(0, title);
     }
-    await saveManualList(manual);
+    await prefs.setStringList(myListKey, [...{...manual}]);
   }
 
   static Future<void> saveWatchedToLocal(Video? video) async {
