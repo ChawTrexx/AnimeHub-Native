@@ -72,7 +72,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   DateTime? _lastTapTime;
   int _lastTapRegion = -1;
 
-  int get _currentSpeedIdx => _speedIdx;
   double get _currentSpeed => _speedList[_speedIdx];
 
   @override
@@ -317,11 +316,11 @@ $content
       try {
         await c.setVolume(1);
         await c.play();
+        _update(() => _muted = false);
       } catch (_) {
-        // Autoplay blocked? try muted
+        // Autoplay blocked → try muted using setVolume(0)
         try {
           await c.setVolume(0);
-          await c.setMuted(true);
           await c.play();
           _update(() {
             _mutedFallback = true;
@@ -400,7 +399,8 @@ $content
     final val = c.value;
     final pos = val.position;
     final dur = val.duration;
-    final buf = val.buffered.isNotEmpty ? val.buffered.last : Duration.zero;
+    // ✅ DurationRange.end fix
+    final buf = val.buffered.isNotEmpty ? val.buffered.last.end : Duration.zero;
 
     if (val.isInitialized && dur.inMilliseconds > 0) {
       if (!_isPlaying && val.isPlaying) {
@@ -484,7 +484,6 @@ $content
   void _unmute() {
     final c = _controller;
     if (c == null) return;
-    c.setMuted(false);
     c.setVolume(1);
     _update(() {
       _mutedFallback = false;
@@ -507,9 +506,25 @@ $content
   void _cycleSpeed() {
     _speedIdx = (_speedIdx + 1) % _speedList.length;
     final s = _speedList[_speedIdx];
-    _controller?.setPlaybackRate(s);
+    // ✅ setPlaybackSpeed
+    _controller?.setPlaybackSpeed(s);
     _update(() {});
     _showToast('Speed ${s}x');
+  }
+
+  void _toggleMute() {
+    final c = _controller;
+    if (c == null) return;
+    final newMuted = !(_muted || _mutedFallback);
+    // ✅ setVolume(0 / 1)
+    c.setVolume(newMuted ? 0 : 1);
+    _update(() {
+      _muted = newMuted;
+      if (!newMuted) {
+        _mutedFallback = false;
+        _showUnmuteChip = false;
+      }
+    });
   }
 
   void _showToast(String msg) {
@@ -669,7 +684,6 @@ $content
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // Video / WebView / Error
           if (_error != null)
             _buildError()
           else if (_useWebView && _webController != null)
@@ -679,7 +693,6 @@ $content
           else
             const SizedBox.shrink(),
 
-          // Tap detector over video area (under controls)
           if (_controller != null && !_useWebView)
             Positioned.fill(
               bottom: 70,
@@ -691,7 +704,6 @@ $content
               ),
             ),
 
-          // Unmute chip
           if (_showUnmuteChip && !_useWebView)
             Positioned(
               top: 12,
@@ -701,7 +713,8 @@ $content
                 child: GestureDetector(
                   onTap: _unmute,
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                     decoration: BoxDecoration(
                       color: Colors.black.withOpacity(0.8),
                       borderRadius: BorderRadius.circular(99),
@@ -724,7 +737,6 @@ $content
               ),
             ),
 
-          // Big play overlay
           if (_showBigPlay && !_loading && _error == null && !_useWebView)
             Positioned.fill(
               child: GestureDetector(
@@ -777,11 +789,8 @@ $content
               ),
             ),
 
-          // Loading overlay
-          if (_loading && _error == null)
-            _buildLoader(),
+          if (_loading && _error == null) _buildLoader(),
 
-          // Controls overlay
           if (!_loading &&
               _error == null &&
               !_useWebView &&
@@ -839,7 +848,8 @@ $content
                     height: 104,
                     child: CircularProgressIndicator(
                       strokeWidth: 2.5,
-                      valueColor: AlwaysStoppedAnimation<Color>(Color(0xFFf5b301)),
+                      valueColor:
+                          AlwaysStoppedAnimation<Color>(Color(0xFFf5b301)),
                       backgroundColor: Color(0x12FFFFFF),
                     ),
                   ),
@@ -936,7 +946,6 @@ $content
           const SizedBox(height: 2),
           Row(
             children: [
-              // Play/Pause gold
               GestureDetector(
                 onTap: _togglePlay,
                 child: Container(
@@ -966,20 +975,10 @@ $content
               ),
               const SizedBox(width: 2),
               _iconBtn(Icons.skip_next, widget.onNext ?? () {}),
-              _iconBtn(_muted || _mutedFallback ? Icons.volume_off : Icons.volume_up, () {
-                final c = _controller;
-                if (c == null) return;
-                final newMuted = !(c.value.isMuted || _mutedFallback);
-                c.setMuted(newMuted);
-                if (!newMuted) c.setVolume(1);
-                _update(() {
-                  _muted = newMuted;
-                  if (!newMuted) {
-                    _mutedFallback = false;
-                    _showUnmuteChip = false;
-                  }
-                });
-              }),
+              _iconBtn(
+                _muted || _mutedFallback ? Icons.volume_off : Icons.volume_up,
+                _toggleMute,
+              ),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 child: Text(
@@ -1193,7 +1192,8 @@ $content
                     left: (fraction * width).clamp(20.0, width - 20),
                     top: -22,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 3),
                       decoration: BoxDecoration(
                         color: const Color(0xEB08090d),
                         borderRadius: BorderRadius.circular(6),
