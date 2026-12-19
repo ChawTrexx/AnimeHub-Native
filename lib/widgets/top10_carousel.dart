@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart';
-import 'package:cached_network_image/cached_network_image.dart';
 import '../models/series.dart';
+import 'fast_thumb.dart';
 
 class Top10Carousel extends StatelessWidget {
   final List<Series> series;
@@ -53,16 +53,11 @@ class Top10Carousel extends StatelessWidget {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          Container(color: const Color(0xFF141923)),
-                          if (thumb.isNotEmpty)
-                            CachedNetworkImage(
-                              imageUrl: thumb,
-                              fit: BoxFit.cover,
-                              placeholder: (_, __) =>
-                                  Container(color: const Color(0xFF141923)),
-                              errorWidget: (_, __, ___) =>
-                                  Container(color: const Color(0xFF141923)),
-                            ),
+                          FastThumb(
+                            url: thumb,
+                            memCacheWidth: 240,
+                            freezeGif: true,
+                          ),
                           DecoratedBox(
                             decoration: BoxDecoration(
                               gradient: LinearGradient(
@@ -195,9 +190,7 @@ class Top10Carousel extends StatelessWidget {
     );
   }
 
-  bool _hasBadges(Series s) {
-    return s.dubLang != null || s.dramaOrigin != null;
-  }
+  bool _hasBadges(Series s) => s.dubLang != null || s.dramaOrigin != null;
 
   Widget _badgeStack(Series s) {
     final badges = <Widget>[];
