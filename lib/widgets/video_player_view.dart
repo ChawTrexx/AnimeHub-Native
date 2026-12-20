@@ -6,6 +6,7 @@ import 'package:floating/floating.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
+import 'package:wakelock_plus/wakelock_plus.dart'; // ✅ screen keep-on
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../services/grouping.dart';
@@ -59,6 +60,9 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   bool _showUnmuteChip = false;
   bool _isFullscreen = false;
   OverlayEntry? _fsOverlay;
+
+  // ✅ Screen keep-on state
+  bool _wakelockOn = false;
 
   double _progress = 0.30;
   String _loadSub = 'Connecting…';
@@ -119,9 +123,25 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _fsOverlay?.markNeedsBuild();
   }
 
+  // ✅ Screen keep-on helpers
+  Future<void> _setWakelock(bool enable) async {
+    try {
+      if (enable && !_wakelockOn) {
+        await WakelockPlus.enable();
+        _wakelockOn = true;
+      } else if (!enable && _wakelockOn) {
+        await WakelockPlus.disable();
+        _wakelockOn = false;
+      }
+    } catch (e) {
+      debugPrint('Wakelock error: $e');
+    }
+  }
+
   void _disposeMedia() {
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _setWakelock(false); // ✅
     _controller?.removeListener(_onVideoTick);
     _controller?.dispose();
     _controller = null;
@@ -266,6 +286,7 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   Future<void> _init() async {
     _initTimeout?.cancel();
+    _setWakelock(false); // ✅ reset before new load
     _update(() {
       _loading = true;
       _error = null;
@@ -363,6 +384,7 @@ $content
   }
 
   /// ✅ Direct video WebView fallback HTML — browser controls nahi, JS bridge se custom UI chalega
+  /// ✅ English subtitle auto-enable (best effort) added
   String _wrapDirectVideoHtml(String url, int startAt) {
     final escUrl = _escapeHtmlAttr(url);
     return '''
@@ -373,22 +395,40 @@ $content
 <style>
 html,body{margin:0;padding:0;background:#000;width:100%;height:100%;overflow:hidden;}
 video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;background:#000;}
+video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
 </style>
 </head>
 <body>
-<video id="ahv" src="$escUrl" playsinline webkit-playsinline autoplay preload="auto"></video>
+<video id="ahv" src="$escUrl" playsinline webkit-playsinline autoplay preload="auto" crossorigin="anonymous"></video>
 <script>
 (function(){
   var v = document.getElementById('ahv');
   var startAt = $startAt;
   var lastT = 0;
   function send(msg){ try { PipBridge.postMessage(msg); } catch(e){} }
+
+  // ✅ English subtitle auto-enable (best effort)
+  function enableEnglishSubs(){
+    try {
+      if (!v.textTracks) return;
+      for (var i = 0; i < v.textTracks.length; i++) {
+        var t = v.textTracks[i];
+        var lang = (t.language || '').toLowerCase();
+        var label = (t.label || '').toLowerCase();
+        if (lang.indexOf('en') === 0 || label.indexOf('english') !== -1 || label === 'eng') {
+          t.mode = 'showing';
+        }
+      }
+    } catch(e){}
+  }
+
   function meta(){
     if (startAt > 5 && isFinite(v.duration) && v.duration > startAt + 10) {
       try { v.currentTime = startAt; } catch(e){}
       startAt = 0;
     }
     send('meta|' + (v.videoWidth||16) + '|' + (v.videoHeight||9) + '|' + (isFinite(v.duration)? v.duration : 0));
+    enableEnglishSubs();
   }
   v.addEventListener('loadedmetadata', meta);
   v.addEventListener('durationchange', meta);
@@ -418,6 +458,10 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       if (p2 && p2.catch) p2.catch(function(){ send('need_tap'); });
     });
   }
+  // subtitle retry (tracks may load late)
+  setTimeout(enableEnglishSubs, 1500);
+  setTimeout(enableEnglishSubs, 4000);
+  setInterval(enableEnglishSubs, 8000);
 })();
 </script>
 </body>
@@ -471,16 +515,17 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             });
             _scheduleHide();
             _setAutoPip(true);
+            _setWakelock(true); // ✅ keep screen on
           } else if (msg == 'pause') {
             _update(() {
               _isPlaying = false;
               if (_webCustomControls && !_loading) {
-                // agar end nahi hua to big play dikhao
                 _showBigPlay = true;
               }
             });
             _hideTimer?.cancel();
             _setAutoPip(false);
+            _setWakelock(false); // ✅
           } else if (msg == 'ended') {
             _update(() {
               _isPlaying = false;
@@ -488,6 +533,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             });
             _clearPosition();
             _setAutoPip(false);
+            _setWakelock(false); // ✅
             widget.onEnded?.call();
           } else if (msg == 'waiting') {
             _update(() => _loadSub = 'Buffering…');
@@ -636,6 +682,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     debugPrint('Auto fallback to WebView: $reason');
 
     _setAutoPip(false);
+    _setWakelock(false); // ✅
     _controller?.removeListener(_onVideoTick);
     _controller?.dispose();
     _controller = null;
@@ -768,6 +815,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
   void _showPlaybackError(String msg) {
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _setWakelock(false); // ✅
     _update(() {
       _loading = false;
       _error = msg;
@@ -803,6 +851,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         });
         _scheduleHide();
         _setAutoPip(true);
+        _setWakelock(true); // ✅
       } else if (_isPlaying && !val.isPlaying) {
         _update(() {
           _isPlaying = false;
@@ -810,6 +859,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         });
         _hideTimer?.cancel();
         _setAutoPip(false);
+        _setWakelock(false); // ✅
       }
     }
 
@@ -826,6 +876,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         dur > Duration.zero) {
       _clearPosition();
       _setAutoPip(false);
+      _setWakelock(false); // ✅
       widget.onEnded?.call();
     }
   }
@@ -885,10 +936,12 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     if (c.value.isPlaying) {
       c.pause();
       _setAutoPip(false);
+      _setWakelock(false); // ✅
     } else {
       if (_mutedFallback) _unmute();
       c.play();
       _setAutoPip(true);
+      _setWakelock(true); // ✅
     }
     _showControlsTemporarily();
   }
@@ -1131,6 +1184,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
   void dispose() {
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _setWakelock(false); // ✅
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     if (_fsOverlay != null) {
@@ -1169,7 +1223,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       child: Stack(
         fit: StackFit.expand,
         children: [
-          // Video / WebView / Error layer
           if (_error != null)
             Positioned.fill(child: _buildError())
           else if (_useWebView && _webController != null)
@@ -1177,7 +1230,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
           else if (_controller != null && _controller!.value.isInitialized)
             Positioned.fill(child: _buildVideoLayer()),
 
-          // Iframe/embed mode ke liye chhote top-right PiP/Open buttons
           if (_error == null &&
               _useWebView &&
               _webController != null &&
@@ -1204,7 +1256,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          // Tap layer (native + web custom controls dono me)
           if (_showCustomUi)
             Positioned.fill(
               bottom: 70,
@@ -1216,7 +1267,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          // Unmute chip
           if (_showUnmuteChip && _showCustomUi)
             Positioned(
               top: 12,
@@ -1250,7 +1300,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          // Big Play overlay
           if (_showBigPlay && !_loading && _showCustomUi)
             Positioned.fill(
               child: GestureDetector(
@@ -1263,6 +1312,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
                     _controller?.play();
                   }
                   _setAutoPip(true);
+                  _setWakelock(true); // ✅
                 },
                 child: Container(
                   color: Colors.black.withOpacity(0.35),
@@ -1308,11 +1358,9 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          // Loader
           if (_loading && _error == null)
             Positioned.fill(child: _buildLoader()),
 
-          // Bottom Custom Controls (same native ExoPlayer UI)
           if (!_loading && _showCustomUi)
             Positioned(
               left: 0,
