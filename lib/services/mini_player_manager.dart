@@ -9,13 +9,15 @@ class MiniPlayerManager extends ChangeNotifier {
   VideoPlayerController? _controller;
   Video? _video;
   double _aspectRatio = 16 / 9;
-  Offset _position = const Offset(16, 90);
+  Offset _position = Offset.zero;
+  bool _hasCustomPosition = false;
   bool _isPlaying = false;
 
   VideoPlayerController? get controller => _controller;
   Video? get video => _video;
   double get aspectRatio => _aspectRatio;
   Offset get position => _position;
+  bool get hasCustomPosition => _hasCustomPosition;
   bool get isPlaying => _isPlaying;
   bool get isActive => _controller != null && _video != null;
 
@@ -24,20 +26,46 @@ class MiniPlayerManager extends ChangeNotifier {
     required Video video,
     double aspectRatio = 16 / 9,
   }) {
+    // ✅ Make sure old controller is fully stopped/disposed
     if (_controller != null && _controller != controller) {
-      try {
-        _controller!.removeListener(_onTick);
-        _controller!.dispose();
-      } catch (_) {}
+      _hardStop(_controller!);
     }
+    if (_controller == controller) {
+      // already attached
+      _video = video;
+      _aspectRatio = (aspectRatio.isFinite && aspectRatio > 0.3)
+          ? aspectRatio
+          : 16 / 9;
+      _isPlaying = controller.value.isPlaying;
+      notifyListeners();
+      return;
+    }
+
     _controller = controller;
     _video = video;
     _aspectRatio = (aspectRatio.isFinite && aspectRatio > 0.3)
         ? aspectRatio
         : 16 / 9;
+    _position = Offset.zero;
+    _hasCustomPosition = false;
     _isPlaying = controller.value.isPlaying;
     controller.addListener(_onTick);
     notifyListeners();
+  }
+
+  void _hardStop(VideoPlayerController c) {
+    try {
+      c.removeListener(_onTick);
+    } catch (_) {}
+    try {
+      c.pause();
+    } catch (_) {}
+    try {
+      c.setVolume(0);
+    } catch (_) {}
+    try {
+      c.dispose();
+    } catch (_) {}
   }
 
   void _onTick() {
@@ -53,15 +81,21 @@ class MiniPlayerManager extends ChangeNotifier {
   VideoPlayerController? detachController() {
     final c = _controller;
     if (c == null) return null;
-    c.removeListener(_onTick);
+    try {
+      c.removeListener(_onTick);
+    } catch (_) {}
     _controller = null;
     _video = null;
+    _isPlaying = false;
+    _hasCustomPosition = false;
+    _position = Offset.zero;
     notifyListeners();
     return c;
   }
 
   void updatePosition(Offset newPos) {
     _position = newPos;
+    _hasCustomPosition = true;
     notifyListeners();
   }
 
@@ -80,15 +114,14 @@ class MiniPlayerManager extends ChangeNotifier {
 
   void close() {
     final c = _controller;
-    if (c != null) {
-      c.removeListener(_onTick);
-      try {
-        c.dispose();
-      } catch (_) {}
-    }
     _controller = null;
     _video = null;
     _isPlaying = false;
+    _hasCustomPosition = false;
+    _position = Offset.zero;
+    if (c != null) {
+      _hardStop(c);
+    }
     notifyListeners();
   }
 }
