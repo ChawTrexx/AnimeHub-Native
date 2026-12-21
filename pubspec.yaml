@@ -21,6 +21,7 @@ dependencies:
   shared_preferences: ^2.2.2
   cupertino_icons: ^1.0.6
   wakelock_plus: ^1.2.8
+  interactive_media_ads: ^0.3.0
 
 dev_dependencies:
   flutter_test:
