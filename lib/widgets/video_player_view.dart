@@ -4,12 +4,14 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:floating/floating.dart';
+import 'package:interactive_media_ads/interactive_media_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../services/grouping.dart';
+import 'ad_manager.dart';
 
 class VideoPlayerView extends StatefulWidget {
   final String rawUrl;
@@ -45,6 +47,7 @@ class VideoPlayerView extends StatefulWidget {
 
 class VideoPlayerViewState extends State<VideoPlayerView> {
   final Floating _floating = Floating();
+  final AdManager _adManager = AdManager();
 
   VideoPlayerController? _controller;
   WebViewController? _webController;
@@ -84,6 +87,11 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   bool _dragging = false;
   double _dragFraction = 0;
 
+  // Ad state
+  bool _adStarted = false;
+  bool _adCompleted = false;
+  bool _showAdWidget = false;
+
   Timer? _hideTimer;
   Timer? _saveTimer;
   Timer? _initTimeout;
@@ -106,13 +114,22 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   @override
   void didUpdateWidget(covariant VideoPlayerView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.rawUrl != widget.rawUrl || oldWidget.videoId != widget.videoId) {
+    if (oldWidget.rawUrl != widget.rawUrl ||
+        oldWidget.videoId != widget.videoId) {
       _disposeMedia();
+      _resetAdState();
       _init();
     }
     if (oldWidget.isPip != widget.isPip) {
       _applyWebViewPipLayout(widget.isPip);
     }
+  }
+
+  void _resetAdState() {
+    _adStarted = false;
+    _adCompleted = false;
+    _showAdWidget = false;
+    _adManager.dispose();
   }
 
   void _update(VoidCallback fn) {
@@ -157,7 +174,6 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     _saveTimer?.cancel();
   }
 
-  /// ✅ Native controller detach for Mini PiP
   VideoPlayerController? detachControllerForMiniPip() {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return null;
@@ -178,7 +194,6 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     return c;
   }
 
-  /// ✅ WebView controller detach for Mini PiP
   WebViewController? detachWebControllerForMiniPip() {
     if (!_useWebView || _webController == null) return null;
     _gen++;
@@ -358,7 +373,6 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       _webAspectRatio = 16 / 9;
     });
 
-    // ✅ Adopt Native controller from Mini PiP
     if (!_presetConsumed &&
         widget.presetController != null &&
         widget.presetController!.value.isInitialized) {
@@ -367,7 +381,6 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       return;
     }
 
-    // ✅ Adopt WebView controller from Mini PiP
     if (!_webPresetConsumed && widget.presetWebController != null) {
       _webPresetConsumed = true;
       _adoptPresetWebController(widget.presetWebController!);
@@ -412,6 +425,125 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       await _startNativePlayer(normalized, gen);
     }
   }
+
+  // ---------------- AD FLOW ----------------
+
+  Future<bool> _maybePlayPreRollAd() async {
+    // PiP me ad nahi chalega
+    if (widget.isPip) return true;
+
+    // Agar pehle se complete ho chuka hai to skip
+    if (_adCompleted) return true;
+
+    // Sirf ek baar per video
+    if (_adStarted) return _adCompleted;
+
+    _adStarted = true;
+
+    // Dummy controller create karo sirf ad player ke liye
+    // (AdManager video playback ke liye video_player controller chahta hai)
+    try {
+      // Native video load hone se pehle ad ke liye ek temporary controller
+      // use nahi kar sakte kyunki stream URL alag hai. 
+      // Isliye hum ad ke liye WebView-like AdWidget use karenge.
+      // IMA SDK AdWidget khud video render karta hai.
+      
+      // AdDisplayContainer me null container pass kiya hai, 
+      // lekin AdWidget ke liye container chahiye. Isliye hum 
+      // WebView fallback se pehle ad show karenge.
+      
+      // Simple approach: IMA AdWidget use karo directly.
+      return true; // Ad flow handled below in _tryStartAdWidget
+    } catch (e) {
+      debugPrint('Ad flow error: $e');
+      _adCompleted = true;
+      return true;
+    }
+  }
+
+  // IMA AdWidget ke liye direct load
+  Future<void> _tryStartAdWidget() async {
+    if (widget.isPip || _adCompleted || _adStarted) return;
+    _adStarted = true;
+
+    try {
+      final adContainer = AdDisplayContainer(
+        container: null,
+        videoAdPlayer: VideoAdPlayer(
+          play: () async {},
+          pause: () async {},
+          getVolume: () async => 1.0,
+          setVolume: (_) async {},
+          getAdProgress: () async =>
+              VideoAdPlayerCallback(currentTime: 0, duration: 0),
+        ),
+      );
+
+      final adsLoader = AdsLoader(container: adContainer);
+      adsLoader.addEventListener(AdsManagerLoadedEvent.type, (event) {
+        final manager = (event as AdsManagerLoadedEvent).adsManager;
+        manager.addEventListener(AdEvent.type, (e) {
+          final adEvent = e as AdEvent;
+          if (adEvent.type == AdEventType.skipped ||
+              adEvent.type == AdEventType.complete) {
+            _adCompleted = true;
+            _update(() {
+              _showAdWidget = false;
+              _loading = false;
+            });
+            _startMainContentAfterAd();
+          }
+        });
+        manager.init();
+        manager.start();
+        _update(() {
+          _showAdWidget = true;
+          _loading = false;
+          _adManager; // keep reference
+        });
+      });
+
+      await adsLoader.requestAds(
+        AdsRequest(adTagUrl: AdManager.adTagUrl),
+      );
+    } catch (e) {
+      debugPrint('AdWidget load error: $e');
+      _adCompleted = true;
+      _update(() {
+        _showAdWidget = false;
+        _loading = false;
+      });
+      _startMainContentAfterAd();
+    }
+  }
+
+  void _startMainContentAfterAd() {
+    // Ab main video content start karo
+    final raw = widget.rawUrl.trim();
+    if (raw.isEmpty) return;
+    final gen = ++_gen;
+    if (raw.toLowerCase().startsWith('<iframe')) {
+      var iframe = raw;
+      if (!iframe.toLowerCase().contains('allow=')) {
+        iframe = iframe.replaceFirst(
+          RegExp(r'<iframe\b', caseSensitive: false),
+          '<iframe allow="autoplay; fullscreen; encrypted-media; picture-in-picture"',
+        );
+      }
+      _iframeHtml = iframe;
+      _startWebViewHtml(_wrapHtml(iframe), gen);
+    } else {
+      final normalized = _normalizeUrl(raw);
+      _normalizedUrl = normalized;
+      if (_isEmbedUrl(normalized)) {
+        _startWebViewUrl(normalized, gen);
+      } else {
+        _startNativePlayer(normalized, gen);
+      }
+    }
+  }
+
+  // ---------------- ADOPT PRESETS ----------------
 
   void _adoptPresetController(VideoPlayerController c) {
     _controller = c;
@@ -957,8 +1089,8 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         final ctrl = _controller;
         if (ctrl != null &&
             ctrl == c &&
-            c.value.isInitialized &&
-            c.value.size.width == 0 &&
+            ctrl.value.isInitialized &&
+            ctrl.value.size.width == 0 &&
             !c.value.hasError) {
           _fallbackToWebView('Unsupported codec/format', gen);
         }
@@ -1350,6 +1482,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     }
     _hideTimer?.cancel();
     _saveTimer?.cancel();
+    _adManager.dispose();
     if (_fsOverlay != null) {
       _fsOverlay?.remove();
       _fsOverlay = null;
@@ -1391,16 +1524,26 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (_error != null)
+          if (_showAdWidget)
+            Positioned.fill(
+              child: Center(
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: AdWidget(
+                    adDisplayContainer: _adManager.adDisplayContainer!,
+                  ),
+                ),
+              ),
+            )
+          else if (_error != null)
             Positioned.fill(child: _buildError())
           else if (_useWebView && _webController != null)
             Positioned.fill(child: WebViewWidget(controller: _webController!))
           else if (_controller != null && _controller!.value.isInitialized)
             Positioned.fill(child: _buildVideoLayer()),
 
-          // ❌ Top-right PiP/Open overlay buttons hata diye
-
-          if ((_controller != null && !_useWebView) || _useWebView)
+          if (!_showAdWidget &&
+              ((_controller != null && !_useWebView) || _useWebView))
             Positioned.fill(
               bottom: 70,
               child: LayoutBuilder(
@@ -1411,7 +1554,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          if (_showUnmuteChip)
+          if (!_showAdWidget && _showUnmuteChip)
             Positioned(
               top: 12,
               left: 0,
@@ -1444,7 +1587,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          if (_showBigPlay && !_loading && _error == null)
+          if (!_showAdWidget && _showBigPlay && !_loading && _error == null)
             Positioned.fill(
               child: GestureDetector(
                 onTap: () {
@@ -1502,10 +1645,11 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          if (_loading && _error == null)
+          if (!_showAdWidget && _loading && _error == null)
             Positioned.fill(child: _buildLoader()),
 
-          if (!_loading &&
+          if (!_showAdWidget &&
+              !_loading &&
               _error == null &&
               ((!_useWebView &&
                       _controller != null &&
