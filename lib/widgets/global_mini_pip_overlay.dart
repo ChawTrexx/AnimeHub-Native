@@ -51,13 +51,32 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
   Widget build(BuildContext context) {
     if (!_manager.isActive) return const SizedBox.shrink();
 
-    final media = MediaQuery.of(context).size;
-    final width = 190.0;
-    final ar = _manager.aspectRatio;
-    final height = (width / ar).clamp(95.0, 220.0);
+    final media = MediaQuery.of(context);
+    final size = media.size;
+    final padding = media.padding;
 
-    final x = _manager.position.dx.clamp(8.0, media.width - width - 8);
-    final y = _manager.position.dy.clamp(70.0, media.height - height - 24);
+    const width = 200.0;
+    final ar = _manager.aspectRatio;
+    final height = (width / ar).clamp(112.0, 230.0);
+
+    final minX = 8.0;
+    final maxX = (size.width - width - 8).clamp(8.0, double.infinity);
+    final minY = padding.top + 12.0;
+    final maxY = (size.height - height - padding.bottom - 24).clamp(
+      minY,
+      double.infinity,
+    );
+
+    // ✅ Default: Right-Bottom corner
+    double x;
+    double y;
+    if (_manager.hasCustomPosition) {
+      x = _manager.position.dx.clamp(minX, maxX);
+      y = _manager.position.dy.clamp(minY, maxY);
+    } else {
+      x = maxX;
+      y = maxY;
+    }
 
     return Positioned(
       left: x,
@@ -66,35 +85,30 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
         color: Colors.transparent,
         child: GestureDetector(
           onPanUpdate: (details) {
-            _manager.updatePosition(
-              Offset(
-                (_manager.position.dx + details.delta.dx)
-                    .clamp(8.0, media.width - width - 8),
-                (_manager.position.dy + details.delta.dy)
-                    .clamp(70.0, media.height - height - 24),
-              ),
-            );
+            final nx = (x + details.delta.dx).clamp(minX, maxX);
+            final ny = (y + details.delta.dy).clamp(minY, maxY);
+            _manager.updatePosition(Offset(nx, ny));
           },
           child: Container(
             width: width,
             height: height,
             decoration: BoxDecoration(
               color: Colors.black,
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(14),
               border: Border.all(
-                color: const Color(0xFFf4b41a).withOpacity(0.85),
-                width: 1.5,
+                color: const Color(0xFFf4b41a).withOpacity(0.9),
+                width: 1.6,
               ),
               boxShadow: [
                 BoxShadow(
-                  color: Colors.black.withOpacity(0.75),
-                  blurRadius: 20,
+                  color: Colors.black.withOpacity(0.8),
+                  blurRadius: 22,
                   offset: const Offset(0, 8),
                 )
               ],
             ),
             child: ClipRRect(
-              borderRadius: BorderRadius.circular(10.5),
+              borderRadius: BorderRadius.circular(12.4),
               child: Stack(
                 fit: StackFit.expand,
                 children: [
@@ -109,7 +123,7 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
                       ),
                     ),
 
-                  // Tap to expand
+                  // Tap to expand into WatchScreen
                   Positioned.fill(
                     child: GestureDetector(
                       behavior: HitTestBehavior.translucent,
@@ -117,67 +131,69 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
                     ),
                   ),
 
-                  // Close button
+                  // Close
                   Positioned(
-                    top: 4,
-                    right: 4,
+                    top: 6,
+                    right: 6,
                     child: GestureDetector(
                       onTap: _manager.close,
                       child: Container(
-                        width: 24,
-                        height: 24,
+                        width: 26,
+                        height: 26,
                         decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.7),
+                          color: Colors.black.withOpacity(0.72),
                           shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white24),
                         ),
                         child: const Icon(Icons.close,
-                            size: 14, color: Colors.white),
+                            size: 15, color: Colors.white),
                       ),
                     ),
                   ),
 
-                  // Play/Pause button
+                  // Play/Pause
                   Positioned(
-                    bottom: 6,
-                    left: 6,
+                    bottom: 8,
+                    left: 8,
                     child: GestureDetector(
                       onTap: _manager.togglePlay,
                       child: Container(
-                        width: 30,
-                        height: 30,
+                        width: 34,
+                        height: 34,
                         decoration: BoxDecoration(
                           color: const Color(0xFFf4b41a),
                           shape: BoxShape.circle,
                           boxShadow: const [
-                            BoxShadow(color: Colors.black54, blurRadius: 6)
+                            BoxShadow(color: Colors.black54, blurRadius: 8)
                           ],
                         ),
                         child: Icon(
                           _manager.isPlaying
                               ? Icons.pause
                               : Icons.play_arrow,
-                          size: 18,
+                          size: 20,
                           color: const Color(0xFF0a0a0a),
                         ),
                       ),
                     ),
                   ),
 
-                  // Expand icon hint
+                  // Expand
                   Positioned(
                     bottom: 10,
                     right: 8,
                     child: GestureDetector(
                       onTap: _expand,
                       child: Container(
-                        padding: const EdgeInsets.all(4),
+                        padding: const EdgeInsets.all(5),
                         decoration: BoxDecoration(
-                          color: Colors.black.withOpacity(0.6),
-                          borderRadius: BorderRadius.circular(6),
+                          color: Colors.black.withOpacity(0.65),
+                          borderRadius: BorderRadius.circular(7),
+                          border: Border.all(color: Colors.white24),
                         ),
                         child: const Icon(
                           Icons.open_in_full,
-                          size: 13,
+                          size: 14,
                           color: Colors.white,
                         ),
                       ),
