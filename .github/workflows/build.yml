@@ -1,68 +1,60 @@
-name: Build AnimeHub APK
+- name: Force minSdkVersion 21 in build.gradle
+  run: |
+    sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle
+    sed -i 's/minSdkVersion 19/minSdkVersion 21/g' android/app/build.gradle
+    echo "Updated build.gradle:"
+    grep "minSdkVersion" android/app/build.gradle
 
-on:
-  push:
-    branches: [ main ]
-  workflow_dispatch:
+- name: Get dependencies
+  run: flutter pub get
 
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
+- name: Generate app launcher icons
+  run: dart run flutter_launcher_icons
 
-      - uses: actions/setup-java@v4
-        with:
-          distribution: 'zulu'
-          java-version: '17'
+# ✅ Maven Central रेट लिमिट (429) से बचने के लिए Google मिरर का उपयोग करें
+- name: Configure Gradle to use Google Maven Mirror
+  run: |
+    mkdir -p ~/.gradle/init.d
+    cat << 'EOF' > ~/.gradle/init.d/google-maven-mirror.gradle.kts
+    val mirror = "https://maven-central.storage-download.googleapis.com/maven2/"
 
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: '3.19.0'
-          channel: 'stable'
+    fun RepositoryHandler.useMirror() {
+        val central = filterIsInstance<MavenArtifactRepository>().filter {
+            it.url.host == "repo.maven.apache.org" || it.url.host == "repo1.maven.org"
+        }
+        if (none { it is MavenArtifactRepository && it.url.toString() == mirror }) {
+            maven(mirror) { name = "GoogleMavenCentralMirror" }
+        }
+        removeAll(central.toSet())
+    }
 
-      - name: Delete old android folder
-        run: rm -rf android
+    settingsEvaluated {
+        pluginManagement.repositories.useMirror()
+        dependencyResolutionManagement.repositories.useMirror()
+    }
+    allprojects {
+        buildscript.repositories.useMirror()
+        afterEvaluate { repositories.useMirror() }
+    }
+    EOF
+    echo "Gradle mirror configured."
 
-      - name: Generate fresh Android project (v2 embedding)
-        run: flutter create . --platforms=android --project-name=animehub --org=com.animehub
+# ✅ Gradle कैशे को सेव करें ताकि अगली बार तेज़ी से डाउनलोड हो
+- name: Cache Gradle modules
+  uses: actions/cache@v4
+  with:
+    path: |
+      ~/.gradle/caches/modules-2
+      ~/.gradle/wrapper
+    key: ${{ runner.os }}-gradle-${{ hashFiles('**/*.gradle*', '**/gradle-wrapper.properties') }}
+    restore-keys: |
+      ${{ runner.os }}-gradle-
 
-      - name: Inject permissions into manifest
-        run: |
-          python3 << 'EOF'
-          path = 'android/app/src/main/AndroidManifest.xml'
-          with open(path) as f:
-              content = f.read()
-          if 'android.permission.INTERNET' not in content:
-              content = content.replace('<application', '<uses-permission android:name="android.permission.INTERNET" />\n    <application', 1)
-          if 'usesCleartextTraffic' not in content:
-              content = content.replace('<application', '<application android:usesCleartextTraffic="true"', 1)
-          if 'supportsPictureInPicture' not in content:
-              content = content.replace('android:exported="true"', 'android:exported="true" android:supportsPictureInPicture="true"', 1)
-          with open(path, 'w') as f:
-              f.write(content)
-          print("Manifest updated")
-          EOF
+- name: Build APK
+  run: flutter build apk --release
 
-      - name: Force minSdkVersion 21 in build.gradle
-        run: |
-          sed -i 's/minSdkVersion flutter.minSdkVersion/minSdkVersion 21/g' android/app/build.gradle
-          sed -i 's/minSdkVersion 19/minSdkVersion 21/g' android/app/build.gradle
-          echo "Updated build.gradle:"
-          grep "minSdkVersion" android/app/build.gradle
-
-      - name: Get dependencies
-        run: flutter pub get
-
-      # ✅ Generate launcher icons
-      - name: Generate app launcher icons
-        run: dart run flutter_launcher_icons
-
-      - name: Build APK
-        run: flutter build apk --release
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
-        with:
-          name: AnimeHub-APK
-          path: build/app/outputs/flutter-apk/app-release.apk
+- name: Upload APK
+  uses: actions/upload-artifact@v4
+  with:
+    name: AnimeHub-APK
+    path: build/app/outputs/flutter-apk/app-release.apk
