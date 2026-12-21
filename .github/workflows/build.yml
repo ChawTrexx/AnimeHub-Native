@@ -58,7 +58,6 @@ jobs:
       - name: Generate app launcher icons
         run: dart run flutter_launcher_icons
 
-      # ✅ Maven Central 429 रेट लिमिट से बचने के लिए Google मिरर कॉन्फ़िगर करें
       - name: Configure Gradle Maven Mirror
         run: |
           mkdir -p ~/.gradle/init.d
@@ -77,21 +76,17 @@ jobs:
           EOF
           echo "Gradle mirror configured."
 
-      # ✅ settings.gradle में PREFER_SETTINGS सेट करें ताकि मिरर कॉन्फ़िगरेशन काम कर सके
       - name: Fix settings.gradle repositories mode
         run: |
-          # settings.gradle फ़ाइल ढूँढें (डिफ़ॉल्ट रूप से यह android/settings.gradle होती है)
           FILE=$(find android -name "settings.gradle*" | head -n 1)
           echo "Patching $FILE..."
           sed -i 's/FAIL_ON_PROJECT_REPOS/PREFER_SETTINGS/g' "$FILE"
-          # Flutter प्लगइन द्वारा जोड़े जाने वाले डिफ़ॉल्ट रिपॉजिटरी को भी जोड़ें
           if ! grep -q "storage.googleapis.com/download.flutter.io" "$FILE"; then
             sed -i '/dependencyResolutionManagement {/,/repositories {/ s/repositories {/repositories {\n        maven { url = uri("https:\/\/storage.googleapis.com\/download.flutter.io") }/' "$FILE"
           fi
           echo "Updated settings.gradle:"
           grep -A 5 "dependencyResolutionManagement" "$FILE" || true
 
-      # ✅ Gradle कैशे सेव करें
       - name: Cache Gradle modules
         uses: actions/cache@v4
         with:
