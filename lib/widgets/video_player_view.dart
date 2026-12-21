@@ -172,7 +172,8 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       return const Rational(16, 9);
     }
     final c = _controller;
-    final ar = (c != null && c.value.isInitialized) ? c.value.aspectRatio : 16 / 9;
+    final ar =
+        (c != null && c.value.isInitialized) ? c.value.aspectRatio : 16 / 9;
     if (ar.isFinite && ar > 0.3 && ar < 4.0) {
       return Rational((ar * 100).round(), 100);
     }
@@ -248,7 +249,9 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
         var res = await req.close();
         await res.drain();
 
-        if (res.statusCode == 405 || res.statusCode == 403 || res.statusCode == 400) {
+        if (res.statusCode == 405 ||
+            res.statusCode == 403 ||
+            res.statusCode == 400) {
           req = await client.openUrl('GET', current);
           req.followRedirects = false;
           req.headers.set('User-Agent', _ua);
@@ -582,7 +585,8 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             _update(() => _loading = false);
             _applyWebViewPipLayout(widget.isPip);
           },
-          onWebResourceError: (err) => debugPrint('WebView error: ${err.description}'),
+          onWebResourceError: (err) =>
+              debugPrint('WebView error: ${err.description}'),
         ),
       );
     if (controller.platform is AndroidWebViewController) {
@@ -777,7 +781,8 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       _initTimeout = Timer(const Duration(seconds: 12), () {
         if (!mounted || gen != _gen) return;
         final ctrl = _controller;
-        if (ctrl == c && !ctrl.value.isInitialized) {
+        // ✅ Fixed: non-null c.value use kiya
+        if (ctrl != null && ctrl == c && !c.value.isInitialized) {
           _fallbackToWebView('Native player timeout', gen);
         }
       });
@@ -846,10 +851,12 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       Timer(const Duration(milliseconds: 2200), () {
         if (!mounted || gen != _gen) return;
         final ctrl = _controller;
-        if (ctrl == c &&
-            ctrl.value.isInitialized &&
-            ctrl.value.size.width == 0 &&
-            !ctrl.value.hasError) {
+        // ✅ Fixed: c.value use kiya taaki null-safety error na aaye
+        if (ctrl != null &&
+            ctrl == c &&
+            c.value.isInitialized &&
+            c.value.size.width == 0 &&
+            !c.value.hasError) {
           _fallbackToWebView('Unsupported codec/format', gen);
         }
       });
@@ -1139,7 +1146,8 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
                 style: TextStyle(
                   fontSize: 12,
                   fontWeight: FontWeight.w700,
-                  color: active ? const Color(0xFFf5b041) : const Color(0xFFcfd4e0),
+                  color:
+                      active ? const Color(0xFFf5b041) : const Color(0xFFcfd4e0),
                 ),
               ),
               if (active) ...[
