@@ -17,7 +17,7 @@ class Top10Carousel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: 295,
+      height: 256,
       child: ListView.separated(
         controller: controller,
         scrollDirection: Axis.horizontal,
@@ -41,117 +41,135 @@ class Top10Carousel extends StatelessWidget {
         child: Stack(
           clipBehavior: Clip.none,
           children: [
-            Padding(
-              padding: const EdgeInsets.only(left: 12, top: 6),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  AspectRatio(
-                    aspectRatio: 2 / 3,
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: Stack(
-                        fit: StackFit.expand,
-                        children: [
-                          FastThumb(
-                            url: thumb,
-                            memCacheWidth: 240,
-                            freezeGif: true,
-                          ),
-                          DecoratedBox(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.bottomCenter,
-                                end: Alignment.topCenter,
-                                colors: [
-                                  Colors.black.withOpacity(0.85),
-                                  Colors.black.withOpacity(0.15),
-                                  Colors.black.withOpacity(0.3),
-                                ],
-                              ),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                AspectRatio(
+                  aspectRatio: 2 / 3,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(12),
+                    child: Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        FastThumb(
+                          url: thumb,
+                          memCacheWidth: 240,
+                          freezeGif: true,
+                        ),
+                        DecoratedBox(
+                          decoration: BoxDecoration(
+                            gradient: LinearGradient(
+                              begin: Alignment.bottomCenter,
+                              end: Alignment.topCenter,
+                              colors: [
+                                Colors.black.withOpacity(0.85),
+                                Colors.black.withOpacity(0.15),
+                                Colors.black.withOpacity(0.28),
+                              ],
                             ),
                           ),
-                          if (_hasBadges(s))
-                            Positioned(
-                              top: 6,
-                              left: 6,
-                              child: _badgeStack(s),
-                            ),
+                        ),
+                        if (_hasBadges(s))
                           Positioned(
                             top: 6,
-                            right: 6,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withOpacity(0.85),
-                                borderRadius: BorderRadius.circular(99),
-                                border: Border.all(color: Colors.white24),
-                              ),
-                              child: Text(
-                                '★ ${s.rating}',
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w800,
-                                  color: Colors.white,
-                                ),
+                            left: 6,
+                            child: _badgeStack(s),
+                          ),
+                        Positioned(
+                          top: 6,
+                          right: 6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withOpacity(0.78),
+                              borderRadius: BorderRadius.circular(99),
+                              border: Border.all(color: Colors.white24),
+                            ),
+                            child: Text(
+                              '★ ${s.rating}',
+                              style: const TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                color: Colors.white,
                               ),
                             ),
                           ),
-                          Positioned(
-                            bottom: 6,
-                            right: 6,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 6, vertical: 2),
-                              decoration: BoxDecoration(
-                                color: const Color(0xFFf4b41a),
-                                borderRadius: BorderRadius.circular(4),
+                        ),
+                        Positioned(
+                          bottom: 6,
+                          right: 6,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 6, vertical: 2),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFf4b41a),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: Text(
+                              '$epCount ${epCount == 1 ? 'EP' : 'EPS'}',
+                              style: const TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w900,
+                                color: Color(0xFF0c0f16),
                               ),
-                              child: Text(
-                                '$epCount ${epCount == 1 ? 'EP' : 'EPS'}',
-                                style: const TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w900,
-                                  color: Color(0xFF0c0f16),
-                                ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+                // Title + Views shifted right so rank sits left
+                Padding(
+                  padding: const EdgeInsets.only(left: 38, right: 2),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        s.seriesTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w800,
+                          color: Colors.white,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.visibility,
+                            size: 11,
+                            color: Color(0xFF9ca3af),
+                          ),
+                          const SizedBox(width: 3),
+                          Flexible(
+                            child: Text(
+                              _fmtViews(s.totalViews),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w500,
+                                color: Color(0xFF9ca3af),
                               ),
                             ),
                           ),
                         ],
                       ),
-                    ),
+                    ],
                   ),
-                  const SizedBox(height: 8),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 20),
-                    child: Text(
-                      s.seriesTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: Color(0xFFf3f4f6),
-                      ),
-                    ),
-                  ),
-                  Padding(
-                    padding: const EdgeInsets.only(left: 20, top: 2),
-                    child: Text(
-                      '👁 ${_fmtViews(s.totalViews)}',
-                      style: const TextStyle(
-                        fontSize: 10,
-                        color: Color(0xFF9ca3af),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+                ),
+              ],
             ),
+            // Rank number bottom-left overlapping poster edge like 2nd image
             Positioned(
-              left: 0,
-              bottom: 2,
+              left: -1,
+              bottom: -2,
               child: _rankNumber(rank),
             ),
           ],
@@ -161,11 +179,12 @@ class Top10Carousel extends StatelessWidget {
   }
 
   Widget _rankNumber(int rank) {
-    final size = rank >= 10 ? 48.0 : 58.0;
+    final size = rank >= 10 ? 48.0 : 56.0;
     final baseStyle = TextStyle(
       fontSize: size,
       fontWeight: FontWeight.w900,
-      height: 0.85,
+      height: 0.88,
+      fontFamily: 'Inter',
     );
 
     return Stack(
@@ -175,7 +194,8 @@ class Top10Carousel extends StatelessWidget {
           style: baseStyle.copyWith(
             foreground: Paint()
               ..style = PaintingStyle.stroke
-              ..strokeWidth = 2.5
+              ..strokeWidth = 2.2
+              ..strokeJoin = StrokeJoin.round
               ..color = Colors.white,
             shadows: const [
               Shadow(color: Colors.black87, blurRadius: 14, offset: Offset(0, 4)),
@@ -218,11 +238,14 @@ class Top10Carousel extends StatelessWidget {
 
   Widget _badge(String label, Color bg, Color fg) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(99),
         border: Border.all(color: Colors.white24),
+        boxShadow: const [
+          BoxShadow(color: Colors.black45, blurRadius: 6, offset: Offset(0, 2))
+        ],
       ),
       child: Text(
         label.toUpperCase(),
