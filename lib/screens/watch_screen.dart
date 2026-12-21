@@ -89,12 +89,14 @@ class _WatchScreenState extends State<WatchScreen> {
   void initState() {
     super.initState();
     _pendingPresetController = widget.presetController;
+
     if (widget.presetVideo != null) {
       _current = widget.presetVideo;
       _currentVideoId = widget.presetVideo!.id;
       _viewsCount = widget.presetVideo!.views;
       _loading = false;
     } else if (MiniPlayerManager.instance.isActive) {
+      // ✅ अलग वीडियो चालू -> पुराना PiP बंद
       MiniPlayerManager.instance.close();
     }
 
@@ -110,7 +112,7 @@ class _WatchScreenState extends State<WatchScreen> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && _pendingPresetController != null) {
-        setState(() => _pendingPresetController = null);
+        _pendingPresetController = null;
       }
     });
   }
@@ -119,6 +121,13 @@ class _WatchScreenState extends State<WatchScreen> {
   void dispose() {
     _pipSub?.cancel();
     _commentController.dispose();
+    if (_pendingPresetController != null) {
+      try {
+        _pendingPresetController!.pause();
+        _pendingPresetController!.dispose();
+      } catch (_) {}
+      _pendingPresetController = null;
+    }
     super.dispose();
   }
 
@@ -469,7 +478,7 @@ class _WatchScreenState extends State<WatchScreen> {
     } catch (_) {}
   }
 
-  /// ✅ Back dabane par agar video play ho rahi hai to Mini PiP me bhej kar Home karo
+  /// ✅ Back -> Mini PiP (right-bottom) -> Home
   void _handleBackToHome() {
     final state = _playerKey.currentState;
     if (state != null && _current != null) {
@@ -486,10 +495,29 @@ class _WatchScreenState extends State<WatchScreen> {
             c.dispose();
           } catch (_) {}
         }
+        _pendingPresetController = null;
         Navigator.of(context).pop();
         return;
       }
     }
+
+    // If preset controller pending and player not mounted yet
+    final pc = _pendingPresetController;
+    if (pc != null && pc.value.isInitialized && _current != null) {
+      _pendingPresetController = null;
+      if (pc.value.isPlaying) {
+        MiniPlayerManager.instance.attach(
+          controller: pc,
+          video: _current!,
+          aspectRatio: _playerAR,
+        );
+      } else {
+        try {
+          pc.dispose();
+        } catch (_) {}
+      }
+    }
+
     Navigator.of(context).pop();
   }
 
@@ -1546,6 +1574,7 @@ class _WatchScreenState extends State<WatchScreen> {
     final thumb = s.secondEpisode.thumbnail ?? s.firstEpisode.thumbnail ?? '';
     return GestureDetector(
       onTap: () {
+        MiniPlayerManager.instance.close();
         Navigator.of(context).pushReplacement(MaterialPageRoute(
           builder: (_) => WatchScreen(videoId: s.firstEpisode.id),
         ));
