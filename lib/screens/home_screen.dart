@@ -4,6 +4,7 @@ import '../models/series.dart';
 import '../models/video.dart';
 import '../services/api.dart';
 import '../services/grouping.dart';
+import '../services/mini_player_manager.dart';
 import '../services/watchlist_service.dart';
 import '../widgets/drawer_menu.dart';
 import '../widgets/hero_carousel.dart';
@@ -23,6 +24,7 @@ class _HomeScreenState extends State<HomeScreen> {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final ScrollController _top10Controller = ScrollController();
   final TextEditingController _searchController = TextEditingController();
+  final GlobalKey _catalogHeadingKey = GlobalKey();
 
   List<Video> _videos = [];
   List<Series> _series = [];
@@ -87,8 +89,8 @@ class _HomeScreenState extends State<HomeScreen> {
           s.rawTitles.any((rt) => keySet.contains(Grouping.makeGroupKey(rt)));
     }).length;
     if (mounted) {
-      setState(() =>
-          _watchlistCount = _series.isEmpty ? names.length : matched);
+      setState(
+          () => _watchlistCount = _series.isEmpty ? names.length : matched);
     }
   }
 
@@ -127,8 +129,9 @@ class _HomeScreenState extends State<HomeScreen> {
         break;
       default:
         base = List.of(_series)
-          ..sort((a, b) =>
-              a.seriesTitle.toLowerCase().compareTo(b.seriesTitle.toLowerCase()));
+          ..sort((a, b) => a.seriesTitle
+              .toLowerCase()
+              .compareTo(b.seriesTitle.toLowerCase()));
     }
     _filtered = base;
   }
@@ -150,14 +153,20 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() => _applyChipSync(key));
   }
 
+  // ✅ Updated: naya video kholte hi purana PiP band + dispose
   void _openSeries(Series s) {
+    MiniPlayerManager.instance.close();
+
+    final targetId = s.firstEpisode.id;
     Navigator.of(context)
         .push(MaterialPageRoute(
-          builder: (_) => WatchScreen(videoId: s.firstEpisode.id),
+          builder: (_) => WatchScreen(videoId: targetId),
         ))
         .then((_) async {
       await _refreshWatchlistCount();
-      if (_chip == 'mylist') _applyChip('mylist');
+      if (_chip == 'mylist') {
+        _applyChip('mylist');
+      }
     });
   }
 
@@ -362,15 +371,17 @@ class _HomeScreenState extends State<HomeScreen> {
                           child: TextField(
                             controller: _searchController,
                             autofocus: true,
-                            style: const TextStyle(color: Colors.white, fontSize: 14),
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 14),
                             decoration: const InputDecoration(
                               hintText: 'Search anime, dub, drama, kdrama...',
-                              hintStyle:
-                                  TextStyle(color: Color(0xFF71717a), fontSize: 13),
+                              hintStyle: TextStyle(
+                                  color: Color(0xFF71717a), fontSize: 13),
                               border: InputBorder.none,
                               isDense: true,
                             ),
-                            onChanged: (v) => setState(() => _searchQuery = v.trim()),
+                            onChanged: (v) =>
+                                setState(() => _searchQuery = v.trim()),
                           ),
                         ),
                         if (_searchController.text.isNotEmpty)
@@ -415,7 +426,8 @@ class _HomeScreenState extends State<HomeScreen> {
                           shrinkWrap: true,
                           physics: const NeverScrollableScrollPhysics(),
                           padding: EdgeInsets.zero,
-                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                          gridDelegate:
+                              SliverGridDelegateWithFixedCrossAxisCount(
                             crossAxisCount: 2,
                             crossAxisSpacing: 14,
                             mainAxisSpacing: 14,
@@ -601,41 +613,49 @@ class _HomeScreenState extends State<HomeScreen> {
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 6),
           child: Row(
             children: [
-              Stack(
+              // Hollow italic TOP + solid gold 10
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.baseline,
+                textBaseline: TextBaseline.alphabetic,
                 children: [
-                  Text(
-                    'TOP ',
-                    style: TextStyle(
-                      fontSize: 24,
-                      fontWeight: FontWeight.w900,
-                      fontStyle: FontStyle.italic,
-                      letterSpacing: 0.8,
-                      foreground: Paint()
-                        ..style = PaintingStyle.stroke
-                        ..strokeWidth = 1.5
-                        ..color = const Color(0xFFf4b41a),
-                    ),
+                  Stack(
+                    children: [
+                      Text(
+                        'TOP',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w900,
+                          fontStyle: FontStyle.italic,
+                          letterSpacing: 0.8,
+                          foreground: Paint()
+                            ..style = PaintingStyle.stroke
+                            ..strokeWidth = 1.4
+                            ..color = const Color(0xFFf4b41a),
+                        ),
+                      ),
+                      const Text(
+                        'TOP',
+                        style: TextStyle(
+                          fontSize: 24,
+                          fontWeight: FontWeight.w900,
+                          fontStyle: FontStyle.italic,
+                          letterSpacing: 0.8,
+                          color: Colors.transparent,
+                        ),
+                      ),
+                    ],
                   ),
+                  const SizedBox(width: 6),
                   const Text(
-                    'TOP ',
+                    '10',
                     style: TextStyle(
                       fontSize: 24,
                       fontWeight: FontWeight.w900,
                       fontStyle: FontStyle.italic,
-                      letterSpacing: 0.8,
-                      color: Colors.transparent,
+                      color: Color(0xFFf4b41a),
                     ),
                   ),
                 ],
-              ),
-              const Text(
-                '10',
-                style: TextStyle(
-                  fontSize: 24,
-                  fontWeight: FontWeight.w900,
-                  fontStyle: FontStyle.italic,
-                  color: Color(0xFFf4b41a),
-                ),
               ),
               const SizedBox(width: 10),
               const Text(
@@ -724,6 +744,7 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     return Padding(
+      key: _catalogHeadingKey,
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
       child: Row(
         children: [
@@ -794,7 +815,14 @@ class _HomeScreenState extends State<HomeScreen> {
             }
             final active = p == _page;
             return GestureDetector(
-              onTap: () => setState(() => _page = p),
+              onTap: () {
+                setState(() => _page = p);
+                final ctx = _catalogHeadingKey.currentContext;
+                if (ctx != null) {
+                  Scrollable.ensureVisible(ctx,
+                      duration: const Duration(milliseconds: 300));
+                }
+              },
               child: Container(
                 constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 alignment: Alignment.center,
@@ -821,7 +849,14 @@ class _HomeScreenState extends State<HomeScreen> {
           }),
           if (_page < total)
             GestureDetector(
-              onTap: () => setState(() => _page++),
+              onTap: () {
+                setState(() => _page++);
+                final ctx = _catalogHeadingKey.currentContext;
+                if (ctx != null) {
+                  Scrollable.ensureVisible(ctx,
+                      duration: const Duration(milliseconds: 300));
+                }
+              },
               child: Container(
                 constraints: const BoxConstraints(minWidth: 60, minHeight: 36),
                 alignment: Alignment.center,
@@ -859,7 +894,8 @@ class _HomeScreenState extends State<HomeScreen> {
               style: TextStyle(fontSize: 20, fontWeight: FontWeight.w900),
               children: [
                 TextSpan(text: 'Anime', style: TextStyle(color: Colors.white)),
-                TextSpan(text: 'Hub', style: TextStyle(color: Color(0xFFf4b41a))),
+                TextSpan(
+                    text: 'Hub', style: TextStyle(color: Color(0xFFf4b41a))),
               ],
             ),
           ),
@@ -899,7 +935,8 @@ class _HomeScreenState extends State<HomeScreen> {
                         shape: BoxShape.circle,
                         border: Border.all(color: Colors.white24),
                       ),
-                      child: const Icon(Icons.send, color: Colors.white, size: 16),
+                      child:
+                          const Icon(Icons.send, color: Colors.white, size: 16),
                     ),
                     const SizedBox(width: 12),
                     const Expanded(
