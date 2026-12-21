@@ -4,7 +4,6 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:floating/floating.dart';
-import 'package:interactive_media_ads/interactive_media_ads.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
@@ -63,6 +62,14 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   bool _detachedForMiniPip = false;
   int _gen = 0;
 
+  // Ad states
+  VideoPlayerController? _adController;
+  AdData? _currentAd;
+  bool _isAdPlaying = false;
+  int _adSkipCountdown = 5;
+  Timer? _adSkipTimer;
+  bool _adChecked = false;
+
   bool _controlsVisible = true;
   bool _showBigPlay = false;
   bool _mutedFallback = false;
@@ -86,11 +93,6 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
 
   bool _dragging = false;
   double _dragFraction = 0;
-
-  // Ad state
-  bool _adStarted = false;
-  bool _adCompleted = false;
-  bool _showAdWidget = false;
 
   Timer? _hideTimer;
   Timer? _saveTimer;
@@ -117,7 +119,8 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     if (oldWidget.rawUrl != widget.rawUrl ||
         oldWidget.videoId != widget.videoId) {
       _disposeMedia();
-      _resetAdState();
+      _disposeAd();
+      _adChecked = false;
       _init();
     }
     if (oldWidget.isPip != widget.isPip) {
@@ -125,18 +128,144 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
-  void _resetAdState() {
-    _adStarted = false;
-    _adCompleted = false;
-    _showAdWidget = false;
-    _adManager.dispose();
-  }
-
   void _update(VoidCallback fn) {
     if (!mounted) return;
     setState(fn);
     _fsOverlay?.markNeedsBuild();
   }
+
+  // ---------------- AD LOGIC ----------------
+
+  Future<void> _startPreRollIfNeeded(VoidCallback onProceed) async {
+    if (widget.isPip ||
+        _adChecked ||
+        widget.presetController != null ||
+        widget.presetWebController != null) {
+      _adChecked = true;
+      onProceed();
+      return;
+    }
+
+    _adChecked = true;
+    _update(() {
+      _loading = true;
+      _loadSub = 'Loading ad…';
+    });
+
+    final ad = await _adManager.fetchPreRollAd();
+    if (!mounted) return;
+
+    if (ad == null || ad.mediaUrl.isEmpty) {
+      onProceed();
+      return;
+    }
+
+    try {
+      final adCtrl = VideoPlayerController.networkUrl(
+        Uri.parse(ad.mediaUrl),
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+        httpHeaders: {'User-Agent': _ua},
+      );
+
+      await adCtrl.initialize();
+      if (!mounted) {
+        adCtrl.dispose();
+        onProceed();
+        return;
+      }
+
+      _currentAd = ad;
+      _adController = adCtrl;
+      _isAdPlaying = true;
+      _adSkipCountdown = ad.skipAfterSeconds;
+      _update(() {
+        _loading = false;
+      });
+
+      adCtrl.addListener(_onAdTick);
+      await adCtrl.setVolume(1);
+      await adCtrl.play();
+
+      _adSkipTimer?.cancel();
+      _adSkipTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+        if (!mounted || !_isAdPlaying) {
+          t.cancel();
+          return;
+        }
+        if (_adSkipCountdown > 0) {
+          _update(() => _adSkipCountdown--);
+        } else {
+          t.cancel();
+        }
+      });
+
+      Future.delayed(Duration(seconds: ad.durationSeconds + 10), () {
+        if (mounted && _isAdPlaying && _adController == adCtrl) {
+          _finishAd(onProceed);
+        }
+      });
+    } catch (_) {
+      onProceed();
+    }
+  }
+
+  void _onAdTick() {
+    final c = _adController;
+    if (c == null || !mounted) return;
+    final val = c.value;
+    if (val.hasError) {
+      _finishAd(() => _init());
+      return;
+    }
+    if (val.isInitialized &&
+        val.duration > Duration.zero &&
+        val.position >= val.duration) {
+      _finishAd(() => _init());
+    }
+  }
+
+  void _skipAd() {
+    _finishAd(() => _init());
+  }
+
+  void _finishAd(VoidCallback onDone) {
+    _adSkipTimer?.cancel();
+    _adSkipTimer = null;
+    final c = _adController;
+    _adController = null;
+    _isAdPlaying = false;
+    if (c != null) {
+      try {
+        c.removeListener(_onAdTick);
+        c.pause();
+        c.dispose();
+      } catch (_) {}
+    }
+    if (mounted) {
+      _update(() {
+        _currentAd = null;
+      });
+      onDone();
+    }
+  }
+
+  void _disposeAd() {
+    _adSkipTimer?.cancel();
+    _adSkipTimer = null;
+    final c = _adController;
+    _adController = null;
+    _isAdPlaying = false;
+    _currentAd = null;
+    if (c != null) {
+      try {
+        c.removeListener(_onAdTick);
+        c.pause();
+        c.dispose();
+      } catch (_) {}
+    }
+  }
+
+  // ---------------- MAIN PLAYER ----------------
 
   void _stopWebVideo() {
     final wc = _webController;
@@ -175,6 +304,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   }
 
   VideoPlayerController? detachControllerForMiniPip() {
+    if (_isAdPlaying) _disposeAd();
     final c = _controller;
     if (c == null || !c.value.isInitialized) return null;
     _gen++;
@@ -195,6 +325,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   }
 
   WebViewController? detachWebControllerForMiniPip() {
+    if (_isAdPlaying) _disposeAd();
     if (!_useWebView || _webController == null) return null;
     _gen++;
     _detachedForMiniPip = true;
@@ -387,6 +518,14 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       return;
     }
 
+    await _startPreRollIfNeeded(() {
+      if (mounted) _loadMainVideo(gen);
+    });
+  }
+
+  Future<void> _loadMainVideo(int gen) async {
+    if (!mounted || gen != _gen) return;
+
     final raw = widget.rawUrl.trim();
     if (raw.isEmpty) {
       _update(() {
@@ -425,125 +564,6 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       await _startNativePlayer(normalized, gen);
     }
   }
-
-  // ---------------- AD FLOW ----------------
-
-  Future<bool> _maybePlayPreRollAd() async {
-    // PiP me ad nahi chalega
-    if (widget.isPip) return true;
-
-    // Agar pehle se complete ho chuka hai to skip
-    if (_adCompleted) return true;
-
-    // Sirf ek baar per video
-    if (_adStarted) return _adCompleted;
-
-    _adStarted = true;
-
-    // Dummy controller create karo sirf ad player ke liye
-    // (AdManager video playback ke liye video_player controller chahta hai)
-    try {
-      // Native video load hone se pehle ad ke liye ek temporary controller
-      // use nahi kar sakte kyunki stream URL alag hai. 
-      // Isliye hum ad ke liye WebView-like AdWidget use karenge.
-      // IMA SDK AdWidget khud video render karta hai.
-      
-      // AdDisplayContainer me null container pass kiya hai, 
-      // lekin AdWidget ke liye container chahiye. Isliye hum 
-      // WebView fallback se pehle ad show karenge.
-      
-      // Simple approach: IMA AdWidget use karo directly.
-      return true; // Ad flow handled below in _tryStartAdWidget
-    } catch (e) {
-      debugPrint('Ad flow error: $e');
-      _adCompleted = true;
-      return true;
-    }
-  }
-
-  // IMA AdWidget ke liye direct load
-  Future<void> _tryStartAdWidget() async {
-    if (widget.isPip || _adCompleted || _adStarted) return;
-    _adStarted = true;
-
-    try {
-      final adContainer = AdDisplayContainer(
-        container: null,
-        videoAdPlayer: VideoAdPlayer(
-          play: () async {},
-          pause: () async {},
-          getVolume: () async => 1.0,
-          setVolume: (_) async {},
-          getAdProgress: () async =>
-              VideoAdPlayerCallback(currentTime: 0, duration: 0),
-        ),
-      );
-
-      final adsLoader = AdsLoader(container: adContainer);
-      adsLoader.addEventListener(AdsManagerLoadedEvent.type, (event) {
-        final manager = (event as AdsManagerLoadedEvent).adsManager;
-        manager.addEventListener(AdEvent.type, (e) {
-          final adEvent = e as AdEvent;
-          if (adEvent.type == AdEventType.skipped ||
-              adEvent.type == AdEventType.complete) {
-            _adCompleted = true;
-            _update(() {
-              _showAdWidget = false;
-              _loading = false;
-            });
-            _startMainContentAfterAd();
-          }
-        });
-        manager.init();
-        manager.start();
-        _update(() {
-          _showAdWidget = true;
-          _loading = false;
-          _adManager; // keep reference
-        });
-      });
-
-      await adsLoader.requestAds(
-        AdsRequest(adTagUrl: AdManager.adTagUrl),
-      );
-    } catch (e) {
-      debugPrint('AdWidget load error: $e');
-      _adCompleted = true;
-      _update(() {
-        _showAdWidget = false;
-        _loading = false;
-      });
-      _startMainContentAfterAd();
-    }
-  }
-
-  void _startMainContentAfterAd() {
-    // Ab main video content start karo
-    final raw = widget.rawUrl.trim();
-    if (raw.isEmpty) return;
-    final gen = ++_gen;
-    if (raw.toLowerCase().startsWith('<iframe')) {
-      var iframe = raw;
-      if (!iframe.toLowerCase().contains('allow=')) {
-        iframe = iframe.replaceFirst(
-          RegExp(r'<iframe\b', caseSensitive: false),
-          '<iframe allow="autoplay; fullscreen; encrypted-media; picture-in-picture"',
-        );
-      }
-      _iframeHtml = iframe;
-      _startWebViewHtml(_wrapHtml(iframe), gen);
-    } else {
-      final normalized = _normalizeUrl(raw);
-      _normalizedUrl = normalized;
-      if (_isEmbedUrl(normalized)) {
-        _startWebViewUrl(normalized, gen);
-      } else {
-        _startNativePlayer(normalized, gen);
-      }
-    }
-  }
-
-  // ---------------- ADOPT PRESETS ----------------
 
   void _adoptPresetController(VideoPlayerController c) {
     _controller = c;
@@ -1091,7 +1111,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             ctrl == c &&
             ctrl.value.isInitialized &&
             ctrl.value.size.width == 0 &&
-            !c.value.hasError) {
+            !ctrl.value.hasError) {
           _fallbackToWebView('Unsupported codec/format', gen);
         }
       });
@@ -1477,12 +1497,12 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     _initTimeout?.cancel();
     _setAutoPip(false);
     _stopWebPolling();
+    _disposeAd();
     if (!_detachedForMiniPip) {
       _stopWebVideo();
     }
     _hideTimer?.cancel();
     _saveTimer?.cancel();
-    _adManager.dispose();
     if (_fsOverlay != null) {
       _fsOverlay?.remove();
       _fsOverlay = null;
@@ -1519,31 +1539,116 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       );
     }
 
+    // ऐड स्क्रीन UI
+    if (_isAdPlaying && _adController != null && _adController!.value.isInitialized) {
+      return Container(
+        color: Colors.black,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Center(
+              child: AspectRatio(
+                aspectRatio: _adController!.value.aspectRatio,
+                child: VideoPlayer(_adController!),
+              ),
+            ),
+            Positioned(
+              top: 12,
+              left: 12,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.black.withOpacity(0.75),
+                  borderRadius: BorderRadius.circular(6),
+                  border: Border.all(color: const Color(0xFFf5b041)),
+                ),
+                child: const Text(
+                  'AD',
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w900,
+                    color: Color(0xFFf5b041),
+                  ),
+                ),
+              ),
+            ),
+            if (_currentAd?.clickThrough != null)
+              Positioned(
+                bottom: 14,
+                left: 14,
+                child: GestureDetector(
+                  onTap: () => launchUrl(
+                    Uri.parse(_currentAd!.clickThrough!),
+                    mode: LaunchMode.externalApplication,
+                  ),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withOpacity(0.75),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: const Text(
+                      'Learn More',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: Colors.white,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            Positioned(
+              top: 12,
+              right: 12,
+              child: GestureDetector(
+                onTap: _adSkipCountdown <= 0 ? _skipAd : null,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                  decoration: BoxDecoration(
+                    color: _adSkipCountdown <= 0
+                        ? const Color(0xFFf5b041)
+                        : Colors.black.withOpacity(0.75),
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(
+                      color: _adSkipCountdown <= 0
+                          ? const Color(0xFFf5b041)
+                          : Colors.white30,
+                    ),
+                  ),
+                  child: Text(
+                    _adSkipCountdown <= 0
+                        ? 'Skip Ad ›'
+                        : 'Skip in ${_adSkipCountdown}s',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w800,
+                      color: _adSkipCountdown <= 0
+                          ? Colors.black
+                          : Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     return Container(
       color: Colors.black,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          if (_showAdWidget)
-            Positioned.fill(
-              child: Center(
-                child: AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: AdWidget(
-                    adDisplayContainer: _adManager.adDisplayContainer!,
-                  ),
-                ),
-              ),
-            )
-          else if (_error != null)
+          if (_error != null)
             Positioned.fill(child: _buildError())
           else if (_useWebView && _webController != null)
             Positioned.fill(child: WebViewWidget(controller: _webController!))
           else if (_controller != null && _controller!.value.isInitialized)
             Positioned.fill(child: _buildVideoLayer()),
 
-          if (!_showAdWidget &&
-              ((_controller != null && !_useWebView) || _useWebView))
+          if ((_controller != null && !_useWebView) || _useWebView)
             Positioned.fill(
               bottom: 70,
               child: LayoutBuilder(
@@ -1554,7 +1659,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          if (!_showAdWidget && _showUnmuteChip)
+          if (_showUnmuteChip)
             Positioned(
               top: 12,
               left: 0,
@@ -1587,7 +1692,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          if (!_showAdWidget && _showBigPlay && !_loading && _error == null)
+          if (_showBigPlay && !_loading && _error == null)
             Positioned.fill(
               child: GestureDetector(
                 onTap: () {
@@ -1645,11 +1750,10 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
 
-          if (!_showAdWidget && _loading && _error == null)
+          if (_loading && _error == null)
             Positioned.fill(child: _buildLoader()),
 
-          if (!_showAdWidget &&
-              !_loading &&
+          if (!_loading &&
               _error == null &&
               ((!_useWebView &&
                       _controller != null &&
