@@ -1,76 +1,137 @@
-import 'package:flutter/material.dart';
-import 'package:interactive_media_ads/interactive_media_ads.dart';
-import 'package:video_player/video_player.dart';
+import 'package:http/http.dart' as http;
+
+class AdData {
+  final String mediaUrl;
+  final String? clickThrough;
+  final List<String> impressions;
+  final int skipAfterSeconds;
+  final int durationSeconds;
+
+  AdData({
+    required this.mediaUrl,
+    this.clickThrough,
+    this.impressions = const [],
+    this.skipAfterSeconds = 5,
+    this.durationSeconds = 15,
+  });
+}
 
 class AdManager {
-  static const String adTagUrl =
+  static const String vastUrl =
       'https://s.magsrv.com/v1/vast.php?idz=6144234';
 
-  AdsLoader? _adsLoader;
-  AdsManager? _adsManager;
-  AdDisplayContainer? _adDisplayContainer;
-
-  bool isAdPlaying = false;
-  bool isAdSkipped = false;
-
-  Future<void> loadAndShowAd({
-    required BuildContext context,
-    required VideoPlayerController controller,
-    required VoidCallback onAdFinished,
-  }) async {
+  Future<AdData?> fetchPreRollAd() async {
     try {
-      // AdDisplayContainer के लिए एक dummy view (IMA को जरूरी है)
-      final adContainer = AdDisplayContainer(
-        container: null,
-        videoAdPlayer: VideoAdPlayer(
-          play: () => controller.play(),
-          pause: () => controller.pause(),
-          getVolume: () async => controller.value.volume,
-          setVolume: (v) async => controller.setVolume(v),
-          getAdProgress: () async {
-            final pos = await controller.position;
-            final dur = controller.value.duration;
-            return VideoAdPlayerCallback(
-              currentTime: (pos ?? Duration.zero).inMilliseconds.toDouble(),
-              duration: dur.inMilliseconds.toDouble(),
-            );
-          },
-        ),
-      );
+      final res = await http
+          .get(Uri.parse(vastUrl), headers: {
+            'User-Agent':
+                'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          })
+          .timeout(const Duration(seconds: 6));
 
-      _adDisplayContainer = adContainer;
-      _adsLoader = AdsLoader(container: adContainer);
+      if (res.statusCode != 200 || res.body.trim().isEmpty) return null;
 
-      _adsLoader!.addEventListener(AdsManagerLoadedEvent.type, (event) {
-        _adsManager = (event as AdsManagerLoadedEvent).adsManager;
+      final xml = res.body;
 
-        _adsManager!.addEventListener(AdEvent.type, (e) {
-          final adEvent = e as AdEvent;
-          if (adEvent.type == AdEventType.skipped ||
-              adEvent.type == AdEventType.complete) {
-            isAdPlaying = false;
-            isAdSkipped = true;
-            onAdFinished();
+      // MediaFile निकालें (MP4 को प्राथमिकता दें)
+      final mediaMatches = RegExp(
+        r'<MediaFile[^>]*>([^<]+)</MediaFile>',
+        caseSensitive: false,
+      ).allMatches(xml);
+
+      String? selectedMedia;
+      for (final m in mediaMatches) {
+        final url = m.group(1)?.trim() ?? '';
+        final fullTag = m.group(0) ?? '';
+        if (url.startsWith('http') &&
+            (fullTag.toLowerCase().contains('video/mp4') ||
+                url.toLowerCase().contains('.mp4'))) {
+          selectedMedia = url;
+          break;
+        }
+      }
+      selectedMedia ??=
+          mediaMatches.isNotEmpty ? mediaMatches.first.group(1)?.trim() : null;
+
+      if (selectedMedia == null || !selectedMedia.startsWith('http')) {
+        return null;
+      }
+
+      // Skip offset
+      int skipSec = 5;
+      final skipMatch = RegExp(
+        r'skipoffset\s*=\s*["\']([^"\']+)["\']',
+        caseSensitive: false,
+      ).firstMatch(xml);
+      if (skipMatch != null) {
+        final val = skipMatch.group(1)!.trim();
+        if (val.toLowerCase() == 'no') {
+          skipSec = 9999;
+        } else {
+          final parts = val.split(':');
+          if (parts.length == 3) {
+            skipSec = (int.tryParse(parts[0]) ?? 0) * 3600 +
+                (int.tryParse(parts[1]) ?? 0) * 60 +
+                (int.tryParse(parts[2].split('.').first) ?? 0);
+          } else if (parts.length == 2) {
+            skipSec = (int.tryParse(parts[0]) ?? 0) * 60 +
+                (int.tryParse(parts[1].split('.').first) ?? 0);
+          } else {
+            skipSec = int.tryParse(val) ?? 5;
           }
-        });
+        }
+      }
 
-        _adsManager!.init();
-        _adsManager!.start();
-        isAdPlaying = true;
-      });
+      // Duration
+      int durSec = 15;
+      final durMatch = RegExp(
+        r'<Duration>([^<]+)</Duration>',
+        caseSensitive: false,
+      ).firstMatch(xml);
+      if (durMatch != null) {
+        final parts = durMatch.group(1)!.trim().split(':');
+        if (parts.length == 3) {
+          durSec = (int.tryParse(parts[0]) ?? 0) * 3600 +
+              (int.tryParse(parts[1]) ?? 0) * 60 +
+              (int.tryParse(parts[2].split('.').first) ?? 0);
+        }
+      }
 
-      await _adsLoader!.requestAds(AdsRequest(adTagUrl: adTagUrl));
-    } catch (e) {
-      debugPrint('Ad load error: $e');
-      onAdFinished(); // ऐड फेल हो तो सीधे वीडियो चलाएं
+      // Impressions
+      final impMatches = RegExp(
+        r'<Impression[^>]*>(?:<!\[CDATA\[)?([^\]<]+)(?:\]\]>)?</Impression>',
+        caseSensitive: false,
+      ).allMatches(xml);
+      final impressions = impMatches
+          .map((m) => m.group(1)?.trim() ?? '')
+          .where((e) => e.startsWith('http'))
+          .toList();
+
+      // ClickThrough
+      String? clickThrough;
+      final clickMatch = RegExp(
+        r'<ClickThrough[^>]*>(?:<!\[CDATA\[)?([^\]<]+)(?:\]\]>)?</ClickThrough>',
+        caseSensitive: false,
+      ).firstMatch(xml);
+      if (clickMatch != null) {
+        final c = clickMatch.group(1)?.trim();
+        if (c != null && c.startsWith('http')) clickThrough = c;
+      }
+
+      // Fire impressions in background
+      for (final imp in impressions) {
+        http.get(Uri.parse(imp)).catchError((_) => http.Response('', 200));
+      }
+
+      return AdData(
+        mediaUrl: selectedMedia,
+        clickThrough: clickThrough,
+        impressions: impressions,
+        skipAfterSeconds: skipSec,
+        durationSeconds: durSec,
+      );
+    } catch (_) {
+      return null;
     }
-  }
-
-  void dispose() {
-    _adsManager?.destroy();
-    _adsLoader?.contentComplete();
-    _adsLoader = null;
-    _adsManager = null;
-    _adDisplayContainer = null;
   }
 }
