@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -15,6 +16,7 @@ class VideoPlayerView extends StatefulWidget {
   final int videoId;
   final bool isPip;
   final VideoPlayerController? presetController;
+  final WebViewController? presetWebController;
   final List<String> availableLangs;
   final String? selectedLang;
   final void Function(String lang)? onSelectLang;
@@ -28,6 +30,7 @@ class VideoPlayerView extends StatefulWidget {
     required this.videoId,
     this.isPip = false,
     this.presetController,
+    this.presetWebController,
     this.availableLangs = const [],
     this.selectedLang,
     this.onSelectLang,
@@ -53,6 +56,8 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   String _iframeHtml = '';
   bool _triedWebViewFallback = false;
   bool _presetConsumed = false;
+  bool _webPresetConsumed = false;
+  bool _detachedForMiniPip = false;
   int _gen = 0;
 
   bool _controlsVisible = true;
@@ -82,6 +87,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   Timer? _hideTimer;
   Timer? _saveTimer;
   Timer? _initTimeout;
+  Timer? _webPollTimer;
   DateTime _lastSetState = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime? _lastTapTime;
   int _lastTapRegion = -1;
@@ -125,11 +131,19 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     } catch (_) {}
   }
 
+  void _stopWebPolling() {
+    _webPollTimer?.cancel();
+    _webPollTimer = null;
+  }
+
   void _disposeMedia() {
     _gen++;
     _initTimeout?.cancel();
     _setAutoPip(false);
-    _stopWebVideo();
+    _stopWebPolling();
+    if (!_detachedForMiniPip) {
+      _stopWebVideo();
+    }
     _controller?.removeListener(_onVideoTick);
     try {
       _controller?.pause();
@@ -143,12 +157,13 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     _saveTimer?.cancel();
   }
 
-  /// ✅ Mini PiP में भेजने के लिए controller detach
+  /// ✅ Native controller detach for Mini PiP
   VideoPlayerController? detachControllerForMiniPip() {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return null;
     _gen++;
     _initTimeout?.cancel();
+    _stopWebPolling();
     _setAutoPip(false);
     _controller = null;
     try {
@@ -161,6 +176,25 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       _fsOverlay = null;
     }
     return c;
+  }
+
+  /// ✅ WebView controller detach for Mini PiP
+  WebViewController? detachWebControllerForMiniPip() {
+    if (!_useWebView || _webController == null) return null;
+    _gen++;
+    _detachedForMiniPip = true;
+    _initTimeout?.cancel();
+    _stopWebPolling();
+    _setAutoPip(false);
+    final wc = _webController;
+    _webController = null;
+    _hideTimer?.cancel();
+    _saveTimer?.cancel();
+    if (_fsOverlay != null) {
+      _fsOverlay?.remove();
+      _fsOverlay = null;
+    }
+    return wc;
   }
 
   Rational _playerRational() {
@@ -297,7 +331,11 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   Future<void> _init() async {
     final int gen = ++_gen;
     _initTimeout?.cancel();
-    _stopWebVideo();
+    _stopWebPolling();
+    _detachedForMiniPip = false;
+    if (_webController == null) {
+      _stopWebVideo();
+    }
     _update(() {
       _loading = true;
       _error = null;
@@ -320,12 +358,19 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       _webAspectRatio = 16 / 9;
     });
 
-    // ✅ Adopt preset controller from Mini PiP if available
+    // ✅ Adopt Native controller from Mini PiP
     if (!_presetConsumed &&
         widget.presetController != null &&
         widget.presetController!.value.isInitialized) {
       _presetConsumed = true;
       _adoptPresetController(widget.presetController!);
+      return;
+    }
+
+    // ✅ Adopt WebView controller from Mini PiP
+    if (!_webPresetConsumed && widget.presetWebController != null) {
+      _webPresetConsumed = true;
+      _adoptPresetWebController(widget.presetWebController!);
       return;
     }
 
@@ -385,7 +430,8 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       _loadSub = 'Ready';
       _position = val.position;
       _duration = val.duration;
-      _buffered = val.buffered.isNotEmpty ? val.buffered.last.end : Duration.zero;
+      _buffered =
+          val.buffered.isNotEmpty ? val.buffered.last.end : Duration.zero;
       _isPlaying = val.isPlaying;
       _muted = val.volume == 0;
       _showBigPlay = !val.isPlaying;
@@ -395,6 +441,61 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
 
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
       _savePosition();
+    });
+  }
+
+  void _adoptPresetWebController(WebViewController wc) {
+    _webController = wc;
+    _update(() {
+      _useWebView = true;
+      _loading = false;
+      _progress = 1.0;
+      _loadSub = 'Ready';
+      _isPlaying = true;
+    });
+    _startWebPolling();
+    _scheduleHide();
+    _setAutoPip(true);
+  }
+
+  void _startWebPolling() {
+    _stopWebPolling();
+    _webPollTimer = Timer.periodic(const Duration(milliseconds: 350), (_) async {
+      if (!mounted || !_useWebView || _webController == null) return;
+      try {
+        final result = await _webController!.runJavaScriptReturningResult(
+          '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(!v) return "{}"; return JSON.stringify({t:v.currentTime||0,d:isFinite(v.duration)?v.duration:0,p:v.paused,b:(v.buffered&&v.buffered.length)?v.buffered.end(v.buffered.length-1):0,w:v.videoWidth||16,h:v.videoHeight||9});})()',
+        );
+        var raw = result.toString();
+        if (raw.startsWith('"') && raw.endsWith('"')) {
+          raw = jsonDecode(raw) as String;
+        }
+        final data = jsonDecode(raw) as Map<String, dynamic>;
+        final pos = (data['t'] as num?)?.toDouble() ?? 0;
+        final dur = (data['d'] as num?)?.toDouble() ?? 0;
+        final paused = data['p'] as bool? ?? false;
+        final buf = (data['b'] as num?)?.toDouble() ?? 0;
+        final w = (data['w'] as num?)?.toDouble() ?? 16;
+        final h = (data['h'] as num?)?.toDouble() ?? 9;
+
+        if (w > 0 && h > 0) {
+          _webAspectRatio = w / h;
+          widget.onAspectRatio?.call(_webAspectRatio);
+        }
+
+        if (!mounted) return;
+        _update(() {
+          if (!_dragging) {
+            _position = Duration(milliseconds: (pos * 1000).round());
+          }
+          if (dur > 0) {
+            _duration = Duration(milliseconds: (dur * 1000).round());
+          }
+          _buffered = Duration(milliseconds: (buf * 1000).round());
+          _isPlaying = !paused;
+          if (!paused && _loading) _loading = false;
+        });
+      } catch (_) {}
     });
   }
 
@@ -528,7 +629,9 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               final posSec = double.tryParse(parts[1]) ?? 0;
               final bufSec = double.tryParse(parts[2]) ?? 0;
               _update(() {
-                _position = Duration(milliseconds: (posSec * 1000).round());
+                if (!_dragging) {
+                  _position = Duration(milliseconds: (posSec * 1000).round());
+                }
                 _buffered = Duration(milliseconds: (bufSec * 1000).round());
               });
             }
@@ -648,6 +751,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       _useWebView = true;
       _loading = false;
     });
+    _startWebPolling();
   }
 
   Future<void> _startWebViewUrl(String url, int gen) async {
@@ -665,6 +769,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       _useWebView = true;
       _loading = false;
     });
+    _startWebPolling();
   }
 
   Future<void> _startWebViewVideo(String url, int gen) async {
@@ -693,6 +798,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       _progress = 0.35;
       _loadSub = 'Buffering…';
     });
+    _startWebPolling();
 
     _saveTimer?.cancel();
     _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
@@ -781,7 +887,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       _initTimeout = Timer(const Duration(seconds: 12), () {
         if (!mounted || gen != _gen) return;
         final ctrl = _controller;
-        // ✅ Fixed: non-null c.value use kiya
         if (ctrl != null && ctrl == c && !c.value.isInitialized) {
           _fallbackToWebView('Native player timeout', gen);
         }
@@ -790,7 +895,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       await c.initialize();
       _initTimeout?.cancel();
 
-      // ✅ Stale check: prevents ghost/double playback
       if (!mounted || gen != _gen || _controller != c) {
         try {
           c.removeListener(_onVideoTick);
@@ -851,7 +955,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       Timer(const Duration(milliseconds: 2200), () {
         if (!mounted || gen != _gen) return;
         final ctrl = _controller;
-        // ✅ Fixed: c.value use kiya taaki null-safety error na aaye
         if (ctrl != null &&
             ctrl == c &&
             c.value.isInitialized &&
@@ -983,7 +1086,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     if (_useWebView) {
       if (_mutedFallback) _unmute();
       _webController?.runJavaScript(
-          '(function(){var v=document.getElementById("ahv"); if(!v)return; if(v.paused){v.play().catch(function(){});}else{v.pause();}})();');
+          '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(!v)return; if(v.paused){v.play().catch(function(){});}else{v.pause();}})();');
       _showControlsTemporarily();
       return;
     }
@@ -1003,7 +1106,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
   void _unmute() {
     if (_useWebView) {
       _webController?.runJavaScript(
-          '(function(){var v=document.getElementById("ahv"); if(v){v.muted=false; v.volume=1; var p=v.play(); if(p&&p.catch)p.catch(function(){});}})();');
+          '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v){v.muted=false; v.volume=1; var p=v.play(); if(p&&p.catch)p.catch(function(){});}})();');
       _update(() {
         _mutedFallback = false;
         _showUnmuteChip = false;
@@ -1024,7 +1127,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
   void _seekRelative(int seconds) {
     if (_useWebView) {
       _webController?.runJavaScript(
-          '(function(){var v=document.getElementById("ahv"); if(v && isFinite(v.duration)){ var t=v.currentTime + ($seconds); if(t<0)t=0; if(t>v.duration)t=v.duration; v.currentTime=t; }})();');
+          '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v && isFinite(v.duration)){ var t=v.currentTime + ($seconds); if(t<0)t=0; if(t>v.duration)t=v.duration; v.currentTime=t; }})();');
       _showControlsTemporarily();
       return;
     }
@@ -1043,7 +1146,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     final s = _speedList[_speedIdx];
     if (_useWebView) {
       _webController?.runJavaScript(
-          '(function(){var v=document.getElementById("ahv"); if(v){v.playbackRate=$s;}})();');
+          '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v){v.playbackRate=$s;}})();');
     } else {
       _controller?.setPlaybackSpeed(s);
     }
@@ -1055,7 +1158,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     final newMuted = !(_muted || _mutedFallback);
     if (_useWebView) {
       _webController?.runJavaScript(
-          '(function(){var v=document.getElementById("ahv"); if(v){v.muted=${newMuted ? 'true' : 'false'}; v.volume=${newMuted ? '0' : '1'};}})();');
+          '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v){v.muted=${newMuted ? 'true' : 'false'}; v.volume=${newMuted ? '0' : '1'};}})();');
       _update(() {
         _muted = newMuted;
         if (!newMuted) {
@@ -1241,7 +1344,10 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     _gen++;
     _initTimeout?.cancel();
     _setAutoPip(false);
-    _stopWebVideo();
+    _stopWebPolling();
+    if (!_detachedForMiniPip) {
+      _stopWebVideo();
+    }
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     if (_fsOverlay != null) {
@@ -1292,28 +1398,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
           else if (_controller != null && _controller!.value.isInitialized)
             Positioned.fill(child: _buildVideoLayer()),
 
-          if (_error == null && _useWebView && _webController != null)
-            Positioned(
-              top: 8,
-              right: 8,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _webOverlayBtn(Icons.picture_in_picture_alt, 'PiP', _enterPip),
-                  const SizedBox(width: 6),
-                  _webOverlayBtn(
-                    Icons.open_in_new,
-                    'Open',
-                    () => launchUrl(
-                      Uri.parse(_normalizedUrl.isNotEmpty
-                          ? _normalizedUrl
-                          : widget.rawUrl),
-                      mode: LaunchMode.externalApplication,
-                    ),
-                  ),
-                ],
-              ),
-            ),
+          // ❌ Top-right PiP/Open overlay buttons hata diye
 
           if ((_controller != null && !_useWebView) || _useWebView)
             Positioned.fill(
@@ -1367,7 +1452,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
                   if (_mutedFallback) _unmute();
                   if (_useWebView) {
                     _webController?.runJavaScript(
-                        '(function(){var v=document.getElementById("ahv"); if(v){v.play().catch(function(){});}})();');
+                        '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v){v.play().catch(function(){});}})();');
                   } else {
                     _controller?.play();
                   }
@@ -1440,32 +1525,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               ),
             ),
         ],
-      ),
-    );
-  }
-
-  Widget _webOverlayBtn(IconData icon, String label, VoidCallback onTap) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-        decoration: BoxDecoration(
-          color: Colors.black.withOpacity(0.7),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: Colors.white24),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 14, color: Colors.white),
-            const SizedBox(width: 4),
-            Text(label,
-                style: const TextStyle(
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w700,
-                    color: Colors.white)),
-          ],
-        ),
       ),
     );
   }
@@ -1752,7 +1811,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         void seekToFraction(double f) {
           if (_useWebView) {
             _webController?.runJavaScript(
-                '(function(){var v=document.getElementById("ahv"); if(v && isFinite(v.duration)){ v.currentTime = $f * v.duration; }})();');
+                '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v && isFinite(v.duration)){ v.currentTime = $f * v.duration; }})();');
             return;
           }
           final c = _controller;
