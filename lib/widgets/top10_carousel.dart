@@ -17,13 +17,13 @@ class Top10Carousel extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return SizedBox(
-      height: 256,
+      height: 288,
       child: ListView.separated(
         controller: controller,
         scrollDirection: Axis.horizontal,
         padding: const EdgeInsets.symmetric(horizontal: 16),
         itemCount: series.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 14),
+        separatorBuilder: (_, __) => const SizedBox(width: 16),
         itemBuilder: (context, i) => _card(series[i], i + 1),
       ),
     );
@@ -37,7 +37,7 @@ class Top10Carousel extends StatelessWidget {
       onTap: () => onTap(s),
       behavior: HitTestBehavior.opaque,
       child: SizedBox(
-        width: 132,
+        width: 150,
         child: Stack(
           clipBehavior: Clip.none,
           children: [
@@ -45,52 +45,54 @@ class Top10Carousel extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
+                // Poster
                 AspectRatio(
                   aspectRatio: 2 / 3,
                   child: ClipRRect(
-                    borderRadius: BorderRadius.circular(12),
+                    borderRadius: BorderRadius.circular(14),
                     child: Stack(
                       fit: StackFit.expand,
                       children: [
                         FastThumb(
                           url: thumb,
-                          memCacheWidth: 240,
+                          memCacheWidth: 300,
                           freezeGif: true,
                         ),
+                        // subtle dark gradient bottom for contrast
                         DecoratedBox(
                           decoration: BoxDecoration(
                             gradient: LinearGradient(
                               begin: Alignment.bottomCenter,
                               end: Alignment.topCenter,
                               colors: [
-                                Colors.black.withOpacity(0.85),
-                                Colors.black.withOpacity(0.15),
-                                Colors.black.withOpacity(0.28),
+                                Colors.black.withOpacity(0.55),
+                                Colors.transparent,
+                                Colors.black.withOpacity(0.18),
                               ],
+                              stops: const [0.0, 0.45, 1.0],
                             ),
                           ),
                         ),
                         if (_hasBadges(s))
                           Positioned(
-                            top: 6,
-                            left: 6,
+                            top: 8,
+                            left: 8,
                             child: _badgeStack(s),
                           ),
                         Positioned(
-                          top: 6,
-                          right: 6,
+                          top: 8,
+                          right: 8,
                           child: Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 2.5),
+                                horizontal: 9, vertical: 4),
                             decoration: BoxDecoration(
-                              color: Colors.black.withOpacity(0.78),
+                              color: Colors.black.withOpacity(0.72),
                               borderRadius: BorderRadius.circular(99),
-                              border: Border.all(color: Colors.white24),
                             ),
                             child: Text(
                               '★ ${s.rating}',
                               style: const TextStyle(
-                                fontSize: 10,
+                                fontSize: 11,
                                 fontWeight: FontWeight.w800,
                                 color: Colors.white,
                               ),
@@ -98,19 +100,19 @@ class Top10Carousel extends StatelessWidget {
                           ),
                         ),
                         Positioned(
-                          bottom: 6,
-                          right: 6,
+                          bottom: 8,
+                          right: 8,
                           child: Container(
                             padding: const EdgeInsets.symmetric(
-                                horizontal: 6, vertical: 2),
+                                horizontal: 8, vertical: 4),
                             decoration: BoxDecoration(
                               color: const Color(0xFFf4b41a),
-                              borderRadius: BorderRadius.circular(4),
+                              borderRadius: BorderRadius.circular(6),
                             ),
                             child: Text(
                               '$epCount ${epCount == 1 ? 'EP' : 'EPS'}',
                               style: const TextStyle(
-                                fontSize: 9.5,
+                                fontSize: 10,
                                 fontWeight: FontWeight.w900,
                                 color: Color(0xFF0c0f16),
                               ),
@@ -121,10 +123,10 @@ class Top10Carousel extends StatelessWidget {
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-                // Title + Views shifted right so rank sits left
+                const SizedBox(height: 12),
+                // Title + views shifted right of rank
                 Padding(
-                  padding: const EdgeInsets.only(left: 38, right: 2),
+                  padding: const EdgeInsets.only(left: 46, right: 2),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -133,29 +135,31 @@ class Top10Carousel extends StatelessWidget {
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                          fontSize: 13,
+                          fontSize: 13.5,
                           fontWeight: FontWeight.w800,
                           color: Colors.white,
+                          height: 1.15,
+                          letterSpacing: -0.1,
                         ),
                       ),
-                      const SizedBox(height: 3),
+                      const SizedBox(height: 4),
                       Row(
                         children: [
                           const Icon(
                             Icons.visibility,
-                            size: 11,
-                            color: Color(0xFF9ca3af),
+                            size: 12.5,
+                            color: Color(0xFFd1d5db),
                           ),
-                          const SizedBox(width: 3),
+                          const SizedBox(width: 4),
                           Flexible(
                             child: Text(
                               _fmtViews(s.totalViews),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
-                                fontSize: 11,
+                                fontSize: 12,
                                 fontWeight: FontWeight.w500,
-                                color: Color(0xFF9ca3af),
+                                color: Color(0xFFd1d5db),
                               ),
                             ),
                           ),
@@ -166,10 +170,10 @@ class Top10Carousel extends StatelessWidget {
                 ),
               ],
             ),
-            // Rank number bottom-left overlapping poster edge like 2nd image
+            // Big hollow white-outline rank number
             Positioned(
-              left: -1,
-              bottom: -2,
+              left: -2,
+              bottom: -4,
               child: _rankNumber(rank),
             ),
           ],
@@ -179,34 +183,24 @@ class Top10Carousel extends StatelessWidget {
   }
 
   Widget _rankNumber(int rank) {
-    final size = rank >= 10 ? 48.0 : 56.0;
-    final baseStyle = TextStyle(
-      fontSize: size,
-      fontWeight: FontWeight.w900,
-      height: 0.88,
-      fontFamily: 'Inter',
-    );
-
-    return Stack(
-      children: [
-        Text(
-          '$rank',
-          style: baseStyle.copyWith(
-            foreground: Paint()
-              ..style = PaintingStyle.stroke
-              ..strokeWidth = 2.2
-              ..strokeJoin = StrokeJoin.round
-              ..color = Colors.white,
-            shadows: const [
-              Shadow(color: Colors.black87, blurRadius: 14, offset: Offset(0, 4)),
-            ],
-          ),
-        ),
-        Text(
-          '$rank',
-          style: baseStyle.copyWith(color: const Color(0xFF0c0f16)),
-        ),
-      ],
+    final size = rank >= 10 ? 62.0 : 76.0;
+    return Text(
+      '$rank',
+      style: TextStyle(
+        fontSize: size,
+        fontWeight: FontWeight.w900,
+        height: 0.82,
+        fontFamily: 'Inter',
+        color: Colors.transparent,
+        foreground: Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.6
+          ..strokeJoin = StrokeJoin.round
+          ..color = Colors.white.withOpacity(0.94),
+        shadows: const [
+          Shadow(color: Colors.black87, blurRadius: 10, offset: Offset(0, 3)),
+        ],
+      ),
     );
   }
 
@@ -238,11 +232,10 @@ class Top10Carousel extends StatelessWidget {
 
   Widget _badge(String label, Color bg, Color fg) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3.5),
       decoration: BoxDecoration(
         color: bg,
         borderRadius: BorderRadius.circular(99),
-        border: Border.all(color: Colors.white24),
         boxShadow: const [
           BoxShadow(color: Colors.black45, blurRadius: 6, offset: Offset(0, 2))
         ],
@@ -250,7 +243,7 @@ class Top10Carousel extends StatelessWidget {
       child: Text(
         label.toUpperCase(),
         style: TextStyle(
-          fontSize: 8.5,
+          fontSize: 9.5,
           fontWeight: FontWeight.w900,
           color: fg,
           letterSpacing: 0.3,
