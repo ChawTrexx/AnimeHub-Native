@@ -1,6 +1,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'screens/home_screen.dart';
+import 'widgets/global_mini_pip_overlay.dart';
+
+final GlobalKey<NavigatorState> appNavigatorKey = GlobalKey<NavigatorState>();
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,6 +25,7 @@ class AnimeHubApp extends StatelessWidget {
     return MaterialApp(
       title: 'AnimeHub',
       debugShowCheckedModeBanner: false,
+      navigatorKey: appNavigatorKey,
       theme: ThemeData(
         useMaterial3: true,
         brightness: Brightness.dark,
@@ -34,6 +38,14 @@ class AnimeHubApp extends StatelessWidget {
         ),
         fontFamily: 'Inter',
       ),
+      builder: (context, child) {
+        return Stack(
+          children: [
+            if (child != null) child,
+            GlobalMiniPipOverlay(navigatorKey: appNavigatorKey),
+          ],
+        );
+      },
       home: const HomeScreen(),
     );
   }
