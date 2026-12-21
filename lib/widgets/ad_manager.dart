@@ -57,12 +57,13 @@ class AdManager {
         return null;
       }
 
-      // Skip offset
+      // Skip offset (✅ r'''...''' इस्तेमाल किया गया है ताकि single/double quote दोनों काम करें)
       int skipSec = 5;
       final skipMatch = RegExp(
-        r'skipoffset\s*=\s*["\']([^"\']+)["\']',
+        r'''skipoffset\s*=\s*["']([^"']+)["']''',
         caseSensitive: false,
       ).firstMatch(xml);
+
       if (skipMatch != null) {
         final val = skipMatch.group(1)!.trim();
         if (val.toLowerCase() == 'no') {
