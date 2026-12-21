@@ -53,6 +53,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   String _iframeHtml = '';
   bool _triedWebViewFallback = false;
   bool _presetConsumed = false;
+  int _gen = 0;
 
   bool _controlsVisible = true;
   bool _showBigPlay = false;
@@ -114,25 +115,45 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     _fsOverlay?.markNeedsBuild();
   }
 
+  void _stopWebVideo() {
+    final wc = _webController;
+    if (wc == null) return;
+    try {
+      wc.runJavaScript(
+        '(function(){try{var v=document.getElementById("ahv"); if(v){v.pause(); v.muted=true; try{v.removeAttribute("src"); v.load();}catch(e){}}}catch(e){} try{document.querySelectorAll("video").forEach(function(x){try{x.pause();x.muted=true;}catch(e){}});}catch(e){}})();',
+      );
+    } catch (_) {}
+  }
+
   void _disposeMedia() {
+    _gen++;
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _stopWebVideo();
     _controller?.removeListener(_onVideoTick);
-    _controller?.dispose();
+    try {
+      _controller?.pause();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
     _controller = null;
     _webController = null;
     _hideTimer?.cancel();
     _saveTimer?.cancel();
   }
 
-  /// ✅ Mini PiP me bhejne ke liye controller detach karta hai
+  /// ✅ Mini PiP में भेजने के लिए controller detach
   VideoPlayerController? detachControllerForMiniPip() {
     final c = _controller;
     if (c == null || !c.value.isInitialized) return null;
+    _gen++;
     _initTimeout?.cancel();
     _setAutoPip(false);
     _controller = null;
-    c.removeListener(_onVideoTick);
+    try {
+      c.removeListener(_onVideoTick);
+    } catch (_) {}
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     if (_fsOverlay != null) {
@@ -271,7 +292,9 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   }
 
   Future<void> _init() async {
+    final int gen = ++_gen;
     _initTimeout?.cancel();
+    _stopWebVideo();
     _update(() {
       _loading = true;
       _error = null;
@@ -321,7 +344,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
         );
       }
       _iframeHtml = iframe;
-      await _startWebViewHtml(_wrapHtml(iframe));
+      await _startWebViewHtml(_wrapHtml(iframe), gen);
       return;
     }
 
@@ -336,9 +359,9 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     _normalizedUrl = normalized;
 
     if (_isEmbedUrl(normalized)) {
-      await _startWebViewUrl(normalized);
+      await _startWebViewUrl(normalized, gen);
     } else {
-      await _startNativePlayer(normalized);
+      await _startNativePlayer(normalized, gen);
     }
   }
 
@@ -556,9 +579,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (_) {
-            if (!_webCustomControlsEnabled) {
-              _update(() => _loading = false);
-            }
+            _update(() => _loading = false);
             _applyWebViewPipLayout(widget.isPip);
           },
           onWebResourceError: (err) => debugPrint('WebView error: ${err.description}'),
@@ -572,9 +593,6 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     }
     return controller;
   }
-
-  // ignore: unused_element
-  bool get _webCustomControlsEnabled => false;
 
   void _applyWebViewPipLayout(bool isPip) {
     if (_webController == null || !_useWebView) return;
@@ -608,36 +626,61 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     _webController!.runJavaScript(js);
   }
 
-  Future<void> _startWebViewHtml(String html) async {
-    _webController = await _createWebController();
-    await _webController!.loadHtmlString(html);
+  Future<void> _startWebViewHtml(String html, int gen) async {
+    final controller = await _createWebController();
+    if (!mounted || gen != _gen) {
+      try {
+        controller.loadHtmlString('about:blank');
+      } catch (_) {}
+      return;
+    }
+    _webController = controller;
+    await controller.loadHtmlString(html);
+    if (!mounted || gen != _gen) {
+      _stopWebVideo();
+      return;
+    }
     _update(() {
       _useWebView = true;
       _loading = false;
     });
   }
 
-  Future<void> _startWebViewUrl(String url) async {
-    _webController = await _createWebController();
+  Future<void> _startWebViewUrl(String url, int gen) async {
+    final controller = await _createWebController();
+    if (!mounted || gen != _gen) return;
+    _webController = controller;
     final content =
         '<iframe src="$url" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>';
-    await _webController!.loadHtmlString(_wrapHtml(content));
+    await controller.loadHtmlString(_wrapHtml(content));
+    if (!mounted || gen != _gen) {
+      _stopWebVideo();
+      return;
+    }
     _update(() {
       _useWebView = true;
       _loading = false;
     });
   }
 
-  Future<void> _startWebViewVideo(String url) async {
+  Future<void> _startWebViewVideo(String url, int gen) async {
     int savedPos = 0;
     try {
       final prefs = await SharedPreferences.getInstance();
       savedPos = prefs.getInt('ah_pos_${widget.videoId}') ?? 0;
     } catch (_) {}
+    if (!mounted || gen != _gen) return;
 
-    _webController = await _createWebController();
+    final controller = await _createWebController();
+    if (!mounted || gen != _gen) return;
+    _webController = controller;
+
     final html = _wrapDirectVideoHtml(url, savedPos);
-    await _webController!.loadHtmlString(html);
+    await controller.loadHtmlString(html);
+    if (!mounted || gen != _gen) {
+      _stopWebVideo();
+      return;
+    }
 
     _update(() {
       _useWebView = true;
@@ -654,7 +697,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
 
     _initTimeout?.cancel();
     _initTimeout = Timer(const Duration(seconds: 10), () {
-      if (!mounted) return;
+      if (!mounted || gen != _gen) return;
       if (_loading) {
         _update(() {
           _loading = false;
@@ -664,7 +707,8 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     });
   }
 
-  Future<void> _fallbackToWebView(String reason) async {
+  Future<void> _fallbackToWebView(String reason, int gen) async {
+    if (gen != _gen) return;
     if (_triedWebViewFallback) {
       _showPlaybackError(
         'Video native aur WebView dono me load nahi ho paya.\n$reason',
@@ -676,7 +720,9 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
 
     _setAutoPip(false);
     _controller?.removeListener(_onVideoTick);
-    _controller?.dispose();
+    try {
+      _controller?.dispose();
+    } catch (_) {}
     _controller = null;
 
     if (_normalizedUrl.isEmpty && _iframeHtml.isEmpty) {
@@ -692,23 +738,25 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       _progress = 0.6;
     });
 
+    final int fallbackGen = ++_gen;
     try {
       if (_iframeHtml.isNotEmpty) {
-        await _startWebViewHtml(_wrapHtml(_iframeHtml));
+        await _startWebViewHtml(_wrapHtml(_iframeHtml), fallbackGen);
       } else if (_isEmbedUrl(_normalizedUrl)) {
-        await _startWebViewUrl(_normalizedUrl);
+        await _startWebViewUrl(_normalizedUrl, fallbackGen);
       } else {
-        await _startWebViewVideo(_normalizedUrl);
+        await _startWebViewVideo(_normalizedUrl, fallbackGen);
       }
     } catch (e) {
       _showPlaybackError('WebView fallback failed: $e');
     }
   }
 
-  Future<void> _startNativePlayer(String url) async {
+  Future<void> _startNativePlayer(String url, int gen) async {
     try {
       _update(() => _loadSub = 'Resolving link…');
       final finalUrl = await _resolveFinalUrl(url);
+      if (!mounted || gen != _gen) return;
       debugPrint('Resolved URL: $finalUrl');
 
       _update(() => _loadSub = 'Loading stream…');
@@ -727,19 +775,27 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
 
       _initTimeout?.cancel();
       _initTimeout = Timer(const Duration(seconds: 12), () {
-        if (!mounted) return;
+        if (!mounted || gen != _gen) return;
         final ctrl = _controller;
-        if (ctrl != null && !ctrl.value.isInitialized) {
-          _fallbackToWebView('Native player timeout');
+        if (ctrl == c && !ctrl.value.isInitialized) {
+          _fallbackToWebView('Native player timeout', gen);
         }
       });
 
       await c.initialize();
       _initTimeout?.cancel();
 
-      if (!mounted) return;
+      // ✅ Stale check: prevents ghost/double playback
+      if (!mounted || gen != _gen || _controller != c) {
+        try {
+          c.removeListener(_onVideoTick);
+          c.dispose();
+        } catch (_) {}
+        return;
+      }
+
       if (c.value.hasError) {
-        _fallbackToWebView(c.value.errorDescription ?? 'Native player error');
+        _fallbackToWebView(c.value.errorDescription ?? 'Native player error', gen);
         return;
       }
 
@@ -755,6 +811,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
           await c.seekTo(Duration(seconds: saved));
         }
       } catch (_) {}
+      if (!mounted || gen != _gen || _controller != c) return;
 
       _update(() {
         _loading = false;
@@ -766,12 +823,15 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       try {
         await c.setVolume(1);
         await c.play();
+        if (!mounted || gen != _gen || _controller != c) return;
         _update(() => _muted = false);
         await _setAutoPip(true);
       } catch (_) {
+        if (!mounted || gen != _gen || _controller != c) return;
         try {
           await c.setVolume(0);
           await c.play();
+          if (!mounted || gen != _gen || _controller != c) return;
           _update(() {
             _mutedFallback = true;
             _showUnmuteChip = true;
@@ -784,22 +844,23 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       }
 
       Timer(const Duration(milliseconds: 2200), () {
-        if (!mounted) return;
+        if (!mounted || gen != _gen) return;
         final ctrl = _controller;
-        if (ctrl != null &&
+        if (ctrl == c &&
             ctrl.value.isInitialized &&
             ctrl.value.size.width == 0 &&
             !ctrl.value.hasError) {
-          _fallbackToWebView('Unsupported codec/format');
+          _fallbackToWebView('Unsupported codec/format', gen);
         }
       });
 
       _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
-        _savePosition();
+        if (gen == _gen) _savePosition();
       });
     } catch (e) {
+      if (!mounted || gen != _gen) return;
       debugPrint('Native video init failed: $e');
-      _fallbackToWebView('Native init error');
+      _fallbackToWebView('Native init error', gen);
     }
   }
 
@@ -817,7 +878,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     final c = _controller;
     if (c == null || !mounted) return;
     if (c.value.hasError) {
-      _fallbackToWebView(c.value.errorDescription ?? 'Playback error');
+      _fallbackToWebView(c.value.errorDescription ?? 'Playback error', _gen);
       return;
     }
 
@@ -1169,8 +1230,10 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
 
   @override
   void dispose() {
+    _gen++;
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _stopWebVideo();
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     if (_fsOverlay != null) {
@@ -1180,7 +1243,12 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]);
     }
     _controller?.removeListener(_onVideoTick);
-    _controller?.dispose();
+    try {
+      _controller?.pause();
+    } catch (_) {}
+    try {
+      _controller?.dispose();
+    } catch (_) {}
     super.dispose();
   }
 
@@ -1216,9 +1284,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
           else if (_controller != null && _controller!.value.isInitialized)
             Positioned.fill(child: _buildVideoLayer()),
 
-          if (_error == null &&
-              _useWebView &&
-              _webController != null)
+          if (_error == null && _useWebView && _webController != null)
             Positioned(
               top: 8,
               right: 8,
