@@ -5,16 +5,26 @@ import 'package:floating/floating.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
+import 'package:video_player/video_player.dart';
 import '../models/video.dart';
 import '../services/api.dart';
 import '../services/grouping.dart';
+import '../services/mini_player_manager.dart';
 import '../services/watchlist_service.dart';
 import '../widgets/fast_thumb.dart';
 import '../widgets/video_player_view.dart';
 
 class WatchScreen extends StatefulWidget {
   final int videoId;
-  const WatchScreen({super.key, required this.videoId});
+  final VideoPlayerController? presetController;
+  final Video? presetVideo;
+
+  const WatchScreen({
+    super.key,
+    required this.videoId,
+    this.presetController,
+    this.presetVideo,
+  });
 
   @override
   State<WatchScreen> createState() => _WatchScreenState();
@@ -43,10 +53,13 @@ class _RecSeries {
 }
 
 class _WatchScreenState extends State<WatchScreen> {
-  final GlobalKey _playerKey = GlobalKey();
+  final GlobalKey<VideoPlayerViewState> _playerKey =
+      GlobalKey<VideoPlayerViewState>();
 
   late int _currentVideoId = widget.videoId;
   Video? _current;
+  VideoPlayerController? _pendingPresetController;
+
   List<Video> _allSeriesEpisodes = [];
   Map<String, List<Video>> _languageGroups = {};
   List<String> _availableLangs = [];
@@ -75,6 +88,16 @@ class _WatchScreenState extends State<WatchScreen> {
   @override
   void initState() {
     super.initState();
+    _pendingPresetController = widget.presetController;
+    if (widget.presetVideo != null) {
+      _current = widget.presetVideo;
+      _currentVideoId = widget.presetVideo!.id;
+      _viewsCount = widget.presetVideo!.views;
+      _loading = false;
+    } else if (MiniPlayerManager.instance.isActive) {
+      MiniPlayerManager.instance.close();
+    }
+
     _initUserName();
     _load();
 
@@ -82,6 +105,12 @@ class _WatchScreenState extends State<WatchScreen> {
       final pip = status == PiPStatus.enabled;
       if (mounted && pip != _isPip) {
         setState(() => _isPip = pip);
+      }
+    });
+
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _pendingPresetController != null) {
+        setState(() => _pendingPresetController = null);
       }
     });
   }
@@ -113,18 +142,15 @@ class _WatchScreenState extends State<WatchScreen> {
 
   List<Video> _sorted(List<Video> list) => [...list]..sort(_sortEpisodes);
 
-  /// ✅ Deduplicate by episodeNumber & merge language fallbacks
   List<Video> _buildVisibleEpisodes(String? lang) {
     final selected = lang ?? _selectedLang ?? 'default';
     final Map<int, Video> byEp = {};
 
-    // 1. Selected language pehle
     for (final v in _languageGroups[selected] ?? const <Video>[]) {
       final ep = v.episodeNumber ?? 0;
       if (ep > 0) byEp[ep] = v;
     }
 
-    // 2. 'default' (bina language tag wale) se missing episodes bharo
     if (selected != 'default') {
       for (final v in _languageGroups['default'] ?? const <Video>[]) {
         final ep = v.episodeNumber ?? 0;
@@ -134,7 +160,6 @@ class _WatchScreenState extends State<WatchScreen> {
       }
     }
 
-    // 3. Safety: agar koi episode number abhi bhi missing hai to _allSeriesEpisodes se bharo
     for (final v in _allSeriesEpisodes) {
       final ep = v.episodeNumber ?? 0;
       if (ep > 0 && !byEp.containsKey(ep)) {
@@ -142,14 +167,12 @@ class _WatchScreenState extends State<WatchScreen> {
       }
     }
 
-    // 4. Agar kisi video me episodeNumber null/0 hai
     final cur = _current;
     if (cur != null && (cur.episodeNumber == null || cur.episodeNumber! <= 0)) {
       byEp[0] = cur;
     }
 
     if (byEp.isEmpty) {
-      // fallback: unique by id
       final Map<int, Video> byId = {};
       for (final v in _allSeriesEpisodes) {
         byId[v.id] = v;
@@ -161,7 +184,6 @@ class _WatchScreenState extends State<WatchScreen> {
       ..sort((a, b) => a.key.compareTo(b.key));
     final result = entries.map((e) => e.value).toList();
 
-    // Current video ensure in list (same episode number replace)
     if (cur != null) {
       final idx = result.indexWhere((e) => e.id == cur.id);
       if (idx == -1) {
@@ -180,9 +202,11 @@ class _WatchScreenState extends State<WatchScreen> {
 
   Future<void> _load() async {
     try {
-      // Parallel: current video + full pool
       final results = await Future.wait([
-        Api.fetchVideoById(_currentVideoId),
+        if (_current == null)
+          Api.fetchVideoById(_currentVideoId)
+        else
+          Future<Video?>.value(_current),
         Api.fetchAllEpisodesPool(),
       ]);
 
@@ -195,16 +219,16 @@ class _WatchScreenState extends State<WatchScreen> {
       }
 
       await WatchlistService.saveWatchedToLocal(current);
-      Api.incrementViews(current.id);
+      if (widget.presetVideo == null) {
+        Api.incrementViews(current.id);
+      }
 
       final currentKey = Grouping.makeGroupKey(current.seriesTitle);
 
-      // ✅ Local grouping — bilkul Home screen jaisa (saare 7 episodes milenge)
       List<Video> episodes = pool
           .where((v) => Grouping.makeGroupKey(v.seriesTitle) == currentKey)
           .toList();
 
-      // Fallback agar pool empty/limited ho
       if (episodes.isEmpty) {
         final baseTitle = Grouping.getBaseTitle(current);
         episodes = await Api.fetchEpisodesByBaseTitle(baseTitle);
@@ -212,15 +236,12 @@ class _WatchScreenState extends State<WatchScreen> {
 
       if (episodes.isEmpty) episodes = [current];
 
-      // Current video ensure karo
       if (!episodes.any((e) => e.id == current.id)) {
         episodes.add(current);
       }
 
-      // Extra safety: same base title filter sirf agar pool se aaye aur groupKey match na kare
       episodes.sort(_sortEpisodes);
 
-      // Language groups
       final groups = <String, List<Video>>{};
       for (final v in episodes) {
         final lang = Grouping.detectLanguage(v);
@@ -250,7 +271,7 @@ class _WatchScreenState extends State<WatchScreen> {
       if (!mounted) return;
       setState(() {
         _current = current;
-        _viewsCount = current.views + 1;
+        _viewsCount = current.views + (widget.presetVideo == null ? 1 : 0);
         _availableLangs = explicitLangs;
         _visibleEpisodes = _buildVisibleEpisodes(selected);
         _loading = false;
@@ -448,6 +469,30 @@ class _WatchScreenState extends State<WatchScreen> {
     } catch (_) {}
   }
 
+  /// ✅ Back dabane par agar video play ho rahi hai to Mini PiP me bhej kar Home karo
+  void _handleBackToHome() {
+    final state = _playerKey.currentState;
+    if (state != null && _current != null) {
+      final c = state.detachControllerForMiniPip();
+      if (c != null && c.value.isInitialized) {
+        if (c.value.isPlaying) {
+          MiniPlayerManager.instance.attach(
+            controller: c,
+            video: _current!,
+            aspectRatio: _playerAR,
+          );
+        } else {
+          try {
+            c.dispose();
+          } catch (_) {}
+        }
+        Navigator.of(context).pop();
+        return;
+      }
+    }
+    Navigator.of(context).pop();
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading) {
@@ -502,211 +547,225 @@ class _WatchScreenState extends State<WatchScreen> {
       );
     }
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF0b0c10),
-      appBar: AppBar(
-        backgroundColor: const Color(0xE60b0c10),
-        surfaceTintColor: Colors.transparent,
-        elevation: 0,
-        automaticallyImplyLeading: false,
-        titleSpacing: 16,
-        title: GestureDetector(
-          onTap: () => Navigator.of(context).pop(),
-          child: const Text.rich(
-            TextSpan(
-              style: TextStyle(
-                  fontSize: 20, fontWeight: FontWeight.w900, letterSpacing: -0.4),
-              children: [
-                TextSpan(text: 'Anime', style: TextStyle(color: Colors.white)),
-                TextSpan(
-                    text: 'Hub', style: TextStyle(color: Color(0xFFf5b041))),
-              ],
+    return PopScope(
+      canPop: false,
+      onPopInvoked: (didPop) {
+        if (didPop) return;
+        _handleBackToHome();
+      },
+      child: Scaffold(
+        backgroundColor: const Color(0xFF0b0c10),
+        appBar: AppBar(
+          backgroundColor: const Color(0xE60b0c10),
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          automaticallyImplyLeading: false,
+          titleSpacing: 16,
+          title: GestureDetector(
+            onTap: _handleBackToHome,
+            child: const Text.rich(
+              TextSpan(
+                style: TextStyle(
+                    fontSize: 20,
+                    fontWeight: FontWeight.w900,
+                    letterSpacing: -0.4),
+                children: [
+                  TextSpan(text: 'Anime', style: TextStyle(color: Colors.white)),
+                  TextSpan(
+                      text: 'Hub', style: TextStyle(color: Color(0xFFf5b041))),
+                ],
+              ),
             ),
           ),
-        ),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.menu, color: Color(0xFFe4e4e7)),
-            onPressed: () => setState(() => _mobileMenuOpen = !_mobileMenuOpen),
-          ),
-          const SizedBox(width: 6),
-        ],
-        bottom: PreferredSize(
-          preferredSize: const Size.fromHeight(1),
-          child: Container(height: 1, color: Colors.white.withOpacity(0.08)),
-        ),
-      ),
-      body: Column(
-        children: [
-          if (_mobileMenuOpen) _buildMobileMenuBar(),
-          Expanded(
-            child: ListView(
-              padding: EdgeInsets.zero,
-              children: [
-                // ===== COMPACT PLAYER STAGE =====
-                Container(
-                  width: double.infinity,
-                  decoration: const BoxDecoration(
-                    color: Colors.black,
-                    border: Border(
-                      top: BorderSide(color: Color(0xFF3c3c3c), width: 2),
-                      bottom: BorderSide(color: Color(0xFF3c3c3c), width: 2),
-                    ),
-                  ),
-                  child: LayoutBuilder(
-                    builder: (context, constraints) {
-                      final maxW = constraints.maxWidth;
-                      final maxH = MediaQuery.of(context).size.height * 0.79;
-                      final safeAR = (_playerAR.isFinite && _playerAR > 0.3)
-                          ? _playerAR
-                          : (16 / 9);
-
-                      double targetH = maxW / safeAR;
-                      if (targetH > maxH) targetH = maxH;
-
-                      return SizedBox(
-                        width: maxW,
-                        height: targetH,
-                        child: VideoPlayerView(
-                          key: _playerKey,
-                          isPip: false,
-                          rawUrl: _current!.videoUrl ?? '',
-                          videoId: _current!.id,
-                          availableLangs: _availableLangs,
-                          selectedLang: _selectedLang,
-                          onSelectLang: _changeLang,
-                          onNext: _nextEpisode,
-                          onEnded: _nextEpisode,
-                          onAspectRatio: (ar) {
-                            if (mounted &&
-                                ar.isFinite &&
-                                ar >= 0.4 &&
-                                ar <= 3.2 &&
-                                (ar - _playerAR).abs() > 0.02) {
-                              setState(() => _playerAR = ar);
-                            }
-                          },
-                        ),
-                      );
-                    },
-                  ),
-                ),
-
-                // Series Header
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF13151b),
-                    border: Border(
-                      bottom: BorderSide(color: Colors.white.withOpacity(0.08)),
-                    ),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Container(
-                            width: 6,
-                            height: 6,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFFf5b041),
-                              shape: BoxShape.circle,
-                              boxShadow: [
-                                BoxShadow(
-                                  color: const Color(0xFFf5b041).withOpacity(0.8),
-                                  blurRadius: 8,
-                                )
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          const Expanded(
-                            child: Text(
-                              'NOW STREAMING',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w700,
-                                color: Color(0xE6f5b041),
-                                letterSpacing: 1.5,
-                              ),
-                            ),
-                          ),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 8, vertical: 3),
-                            decoration: BoxDecoration(
-                              color: const Color(0x26f5b041),
-                              borderRadius: BorderRadius.circular(4),
-                              border: Border.all(color: const Color(0x59f5b041)),
-                            ),
-                            child: Text(
-                              'EP $epNum',
-                              style: const TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                                color: Color(0xFFf5b041),
-                                letterSpacing: 1,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        seriesName,
-                        style: const TextStyle(
-                          fontSize: 19,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFFe4e4e7),
-                          height: 1.25,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                // Prev / Next
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
-                  child: Row(
-                    children: [
-                      Expanded(
-                        child: _prevNextBtn(
-                          label: 'Previous',
-                          icon: '‹',
-                          iconLeft: true,
-                          enabled: _currentIndex > 0,
-                          onTap: _prevEpisode,
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: _prevNextBtn(
-                          label: 'Next',
-                          icon: '›',
-                          iconLeft: false,
-                          enabled: _currentIndex >= 0 &&
-                              _currentIndex < _visibleEpisodes.length - 1,
-                          onTap: _nextEpisode,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-
-                const SizedBox(height: 8),
-                _buildEpisodesSection(),
-                const SizedBox(height: 12),
-                _buildCommentsSection(),
-                const SizedBox(height: 12),
-                _buildRecommendedSection(),
-                const SizedBox(height: 24),
-              ],
+          actions: [
+            IconButton(
+              icon: const Icon(Icons.menu, color: Color(0xFFe4e4e7)),
+              onPressed: () => setState(() => _mobileMenuOpen = !_mobileMenuOpen),
             ),
+            const SizedBox(width: 6),
+          ],
+          bottom: PreferredSize(
+            preferredSize: const Size.fromHeight(1),
+            child: Container(height: 1, color: Colors.white.withOpacity(0.08)),
           ),
-        ],
+        ),
+        body: Column(
+          children: [
+            if (_mobileMenuOpen) _buildMobileMenuBar(),
+            Expanded(
+              child: ListView(
+                padding: EdgeInsets.zero,
+                children: [
+                  Container(
+                    width: double.infinity,
+                    decoration: const BoxDecoration(
+                      color: Colors.black,
+                      border: Border(
+                        top: BorderSide(color: Color(0xFF3c3c3c), width: 2),
+                        bottom: BorderSide(color: Color(0xFF3c3c3c), width: 2),
+                      ),
+                    ),
+                    child: LayoutBuilder(
+                      builder: (context, constraints) {
+                        final maxW = constraints.maxWidth;
+                        final maxH = MediaQuery.of(context).size.height * 0.79;
+                        final safeAR = (_playerAR.isFinite && _playerAR > 0.3)
+                            ? _playerAR
+                            : (16 / 9);
+
+                        double targetH = maxW / safeAR;
+                        if (targetH > maxH) targetH = maxH;
+
+                        return SizedBox(
+                          width: maxW,
+                          height: targetH,
+                          child: VideoPlayerView(
+                            key: _playerKey,
+                            isPip: false,
+                            rawUrl: _current!.videoUrl ?? '',
+                            videoId: _current!.id,
+                            presetController:
+                                (_current?.id == widget.presetVideo?.id)
+                                    ? _pendingPresetController
+                                    : null,
+                            availableLangs: _availableLangs,
+                            selectedLang: _selectedLang,
+                            onSelectLang: _changeLang,
+                            onNext: _nextEpisode,
+                            onEnded: _nextEpisode,
+                            onAspectRatio: (ar) {
+                              if (mounted &&
+                                  ar.isFinite &&
+                                  ar >= 0.4 &&
+                                  ar <= 3.2 &&
+                                  (ar - _playerAR).abs() > 0.02) {
+                                setState(() => _playerAR = ar);
+                              }
+                            },
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+
+                  // Series Header
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+                    decoration: BoxDecoration(
+                      color: const Color(0xFF13151b),
+                      border: Border(
+                        bottom:
+                            BorderSide(color: Colors.white.withOpacity(0.08)),
+                      ),
+                    ),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: const Color(0xFFf5b041),
+                                shape: BoxShape.circle,
+                                boxShadow: [
+                                  BoxShadow(
+                                    color:
+                                        const Color(0xFFf5b041).withOpacity(0.8),
+                                    blurRadius: 8,
+                                  )
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            const Expanded(
+                              child: Text(
+                                'NOW STREAMING',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xE6f5b041),
+                                  letterSpacing: 1.5,
+                                ),
+                              ),
+                            ),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 8, vertical: 3),
+                              decoration: BoxDecoration(
+                                color: const Color(0x26f5b041),
+                                borderRadius: BorderRadius.circular(4),
+                                border:
+                                    Border.all(color: const Color(0x59f5b041)),
+                              ),
+                              child: Text(
+                                'EP $epNum',
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                  color: Color(0xFFf5b041),
+                                  letterSpacing: 1,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 6),
+                        Text(
+                          seriesName,
+                          style: const TextStyle(
+                            fontSize: 19,
+                            fontWeight: FontWeight.w800,
+                            color: Color(0xFFe4e4e7),
+                            height: 1.25,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: _prevNextBtn(
+                            label: 'Previous',
+                            icon: '‹',
+                            iconLeft: true,
+                            enabled: _currentIndex > 0,
+                            onTap: _prevEpisode,
+                          ),
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: _prevNextBtn(
+                            label: 'Next',
+                            icon: '›',
+                            iconLeft: false,
+                            enabled: _currentIndex >= 0 &&
+                                _currentIndex < _visibleEpisodes.length - 1,
+                            onTap: _nextEpisode,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                  const SizedBox(height: 8),
+                  _buildEpisodesSection(),
+                  const SizedBox(height: 12),
+                  _buildCommentsSection(),
+                  const SizedBox(height: 12),
+                  _buildRecommendedSection(),
+                  const SizedBox(height: 24),
+                ],
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -732,7 +791,7 @@ class _WatchScreenState extends State<WatchScreen> {
           _menuChip(
             icon: Icons.home_outlined,
             label: 'Home',
-            onTap: () => Navigator.of(context).pop(),
+            onTap: _handleBackToHome,
           ),
           _menuChip(
             icon: Icons.group_outlined,
