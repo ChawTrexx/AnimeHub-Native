@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 import '../models/video.dart';
 import '../services/api.dart';
 import '../services/grouping.dart';
@@ -17,12 +18,14 @@ import '../widgets/video_player_view.dart';
 class WatchScreen extends StatefulWidget {
   final int videoId;
   final VideoPlayerController? presetController;
+  final WebViewController? presetWebController;
   final Video? presetVideo;
 
   const WatchScreen({
     super.key,
     required this.videoId,
     this.presetController,
+    this.presetWebController,
     this.presetVideo,
   });
 
@@ -59,6 +62,7 @@ class _WatchScreenState extends State<WatchScreen> {
   late int _currentVideoId = widget.videoId;
   Video? _current;
   VideoPlayerController? _pendingPresetController;
+  WebViewController? _pendingPresetWebController;
 
   List<Video> _allSeriesEpisodes = [];
   Map<String, List<Video>> _languageGroups = {};
@@ -89,6 +93,7 @@ class _WatchScreenState extends State<WatchScreen> {
   void initState() {
     super.initState();
     _pendingPresetController = widget.presetController;
+    _pendingPresetWebController = widget.presetWebController;
 
     if (widget.presetVideo != null) {
       _current = widget.presetVideo;
@@ -114,6 +119,9 @@ class _WatchScreenState extends State<WatchScreen> {
       if (mounted && _pendingPresetController != null) {
         _pendingPresetController = null;
       }
+      if (mounted && _pendingPresetWebController != null) {
+        _pendingPresetWebController = null;
+      }
     });
   }
 
@@ -127,6 +135,12 @@ class _WatchScreenState extends State<WatchScreen> {
         _pendingPresetController!.dispose();
       } catch (_) {}
       _pendingPresetController = null;
+    }
+    if (_pendingPresetWebController != null) {
+      try {
+        _pendingPresetWebController!.loadRequest(Uri.parse('about:blank'));
+      } catch (_) {}
+      _pendingPresetWebController = null;
     }
     super.dispose();
   }
@@ -196,7 +210,8 @@ class _WatchScreenState extends State<WatchScreen> {
     if (cur != null) {
       final idx = result.indexWhere((e) => e.id == cur.id);
       if (idx == -1) {
-        final epIdx = result.indexWhere((e) => e.episodeNumber == cur.episodeNumber);
+        final epIdx =
+            result.indexWhere((e) => e.episodeNumber == cur.episodeNumber);
         if (epIdx != -1) {
           result[epIdx] = cur;
         } else {
@@ -320,9 +335,8 @@ class _WatchScreenState extends State<WatchScreen> {
     WatchlistService.saveWatchedToLocal(v);
     Api.incrementViews(v.id);
 
-    final langToUse = keepLangSelection
-        ? (newLang ?? _selectedLang)
-        : (newLang ?? _selectedLang);
+    final langToUse =
+        keepLangSelection ? (newLang ?? _selectedLang) : (newLang ?? _selectedLang);
 
     setState(() {
       _current = v;
@@ -478,10 +492,11 @@ class _WatchScreenState extends State<WatchScreen> {
     } catch (_) {}
   }
 
-  /// ✅ Back -> Mini PiP (right-bottom) -> Home
+  /// ✅ Back -> Mini PiP (Native + WebView dono)
   void _handleBackToHome() {
     final state = _playerKey.currentState;
     if (state != null && _current != null) {
+      // 1. Native controller detach
       final c = state.detachControllerForMiniPip();
       if (c != null && c.value.isInitialized) {
         if (c.value.isPlaying) {
@@ -496,12 +511,27 @@ class _WatchScreenState extends State<WatchScreen> {
           } catch (_) {}
         }
         _pendingPresetController = null;
+        _pendingPresetWebController = null;
+        Navigator.of(context).pop();
+        return;
+      }
+
+      // 2. WebView controller detach
+      final wc = state.detachWebControllerForMiniPip();
+      if (wc != null) {
+        MiniPlayerManager.instance.attachWeb(
+          controller: wc,
+          video: _current!,
+          aspectRatio: _playerAR,
+        );
+        _pendingPresetController = null;
+        _pendingPresetWebController = null;
         Navigator.of(context).pop();
         return;
       }
     }
 
-    // If preset controller pending and player not mounted yet
+    // 3. Pending presets (agar player build se pehle back ho)
     final pc = _pendingPresetController;
     if (pc != null && pc.value.isInitialized && _current != null) {
       _pendingPresetController = null;
@@ -516,6 +546,16 @@ class _WatchScreenState extends State<WatchScreen> {
           pc.dispose();
         } catch (_) {}
       }
+    }
+
+    final pwc = _pendingPresetWebController;
+    if (pwc != null && _current != null) {
+      _pendingPresetWebController = null;
+      MiniPlayerManager.instance.attachWeb(
+        controller: pwc,
+        video: _current!,
+        aspectRatio: _playerAR,
+      );
     }
 
     Navigator.of(context).pop();
@@ -655,6 +695,10 @@ class _WatchScreenState extends State<WatchScreen> {
                             presetController:
                                 (_current?.id == widget.presetVideo?.id)
                                     ? _pendingPresetController
+                                    : null,
+                            presetWebController:
+                                (_current?.id == widget.presetVideo?.id)
+                                    ? _pendingPresetWebController
                                     : null,
                             availableLangs: _availableLangs,
                             selectedLang: _selectedLang,
@@ -851,13 +895,12 @@ class _WatchScreenState extends State<WatchScreen> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
         decoration: BoxDecoration(
-          color: accent
-              ? const Color(0x26f5b041)
-              : const Color(0xE61a1d26),
+          color: accent ? const Color(0x26f5b041) : const Color(0xE61a1d26),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
-            color:
-                accent ? const Color(0x59f5b041) : Colors.white.withOpacity(0.08),
+            color: accent
+                ? const Color(0x59f5b041)
+                : Colors.white.withOpacity(0.08),
           ),
         ),
         child: Row(
@@ -870,7 +913,8 @@ class _WatchScreenState extends State<WatchScreen> {
               style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.w600,
-                color: accent ? const Color(0xFFf5b041) : const Color(0xFFe4e4e7),
+                color:
+                    accent ? const Color(0xFFf5b041) : const Color(0xFFe4e4e7),
               ),
             ),
           ],
