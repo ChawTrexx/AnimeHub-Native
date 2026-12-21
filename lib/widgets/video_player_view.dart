@@ -6,7 +6,6 @@ import 'package:floating/floating.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
-import 'package:wakelock_plus/wakelock_plus.dart'; // ✅ screen keep-on
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../services/grouping.dart';
@@ -15,6 +14,7 @@ class VideoPlayerView extends StatefulWidget {
   final String rawUrl;
   final int videoId;
   final bool isPip;
+  final VideoPlayerController? presetController;
   final List<String> availableLangs;
   final String? selectedLang;
   final void Function(String lang)? onSelectLang;
@@ -27,6 +27,7 @@ class VideoPlayerView extends StatefulWidget {
     required this.rawUrl,
     required this.videoId,
     this.isPip = false,
+    this.presetController,
     this.availableLangs = const [],
     this.selectedLang,
     this.onSelectLang,
@@ -36,23 +37,22 @@ class VideoPlayerView extends StatefulWidget {
   });
 
   @override
-  State<VideoPlayerView> createState() => _VideoPlayerViewState();
+  State<VideoPlayerView> createState() => VideoPlayerViewState();
 }
 
-class _VideoPlayerViewState extends State<VideoPlayerView> {
+class VideoPlayerViewState extends State<VideoPlayerView> {
   final Floating _floating = Floating();
 
   VideoPlayerController? _controller;
   WebViewController? _webController;
-
   bool _useWebView = false;
-  bool _webCustomControls = false; // ✅ WebView + Native-like Custom UI
   bool _loading = true;
   String? _error;
   String? _errorLink;
   String _normalizedUrl = '';
   String _iframeHtml = '';
   bool _triedWebViewFallback = false;
+  bool _presetConsumed = false;
 
   bool _controlsVisible = true;
   bool _showBigPlay = false;
@@ -60,9 +60,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
   bool _showUnmuteChip = false;
   bool _isFullscreen = false;
   OverlayEntry? _fsOverlay;
-
-  // ✅ Screen keep-on state
-  bool _wakelockOn = false;
 
   double _progress = 0.30;
   String _loadSub = 'Connecting…';
@@ -93,12 +90,6 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
 
   double get _currentSpeed => _speedList[_speedIdx];
 
-  bool get _showCustomUi {
-    if (_error != null) return false;
-    if (_useWebView) return _webCustomControls;
-    return _controller != null && _controller!.value.isInitialized;
-  }
-
   @override
   void initState() {
     super.initState();
@@ -123,33 +114,32 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     _fsOverlay?.markNeedsBuild();
   }
 
-  // ✅ Screen keep-on helpers
-  Future<void> _setWakelock(bool enable) async {
-    try {
-      if (enable && !_wakelockOn) {
-        await WakelockPlus.enable();
-        _wakelockOn = true;
-      } else if (!enable && _wakelockOn) {
-        await WakelockPlus.disable();
-        _wakelockOn = false;
-      }
-    } catch (e) {
-      debugPrint('Wakelock error: $e');
-    }
-  }
-
   void _disposeMedia() {
     _initTimeout?.cancel();
     _setAutoPip(false);
-    _setWakelock(false); // ✅
     _controller?.removeListener(_onVideoTick);
     _controller?.dispose();
     _controller = null;
     _webController = null;
-    _useWebView = false;
-    _webCustomControls = false;
     _hideTimer?.cancel();
     _saveTimer?.cancel();
+  }
+
+  /// ✅ Mini PiP me bhejne ke liye controller detach karta hai
+  VideoPlayerController? detachControllerForMiniPip() {
+    final c = _controller;
+    if (c == null || !c.value.isInitialized) return null;
+    _initTimeout?.cancel();
+    _setAutoPip(false);
+    _controller = null;
+    c.removeListener(_onVideoTick);
+    _hideTimer?.cancel();
+    _saveTimer?.cancel();
+    if (_fsOverlay != null) {
+      _fsOverlay?.remove();
+      _fsOverlay = null;
+    }
+    return c;
   }
 
   Rational _playerRational() {
@@ -280,19 +270,13 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
         lower.contains('short.icu');
   }
 
-  void _webJs(String js) {
-    _webController?.runJavaScript(js);
-  }
-
   Future<void> _init() async {
     _initTimeout?.cancel();
-    _setWakelock(false); // ✅ reset before new load
     _update(() {
       _loading = true;
       _error = null;
       _errorLink = null;
       _useWebView = false;
-      _webCustomControls = false;
       _showBigPlay = false;
       _mutedFallback = false;
       _showUnmuteChip = false;
@@ -309,6 +293,15 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
       _triedWebViewFallback = false;
       _webAspectRatio = 16 / 9;
     });
+
+    // ✅ Adopt preset controller from Mini PiP if available
+    if (!_presetConsumed &&
+        widget.presetController != null &&
+        widget.presetController!.value.isInitialized) {
+      _presetConsumed = true;
+      _adoptPresetController(widget.presetController!);
+      return;
+    }
 
     final raw = widget.rawUrl.trim();
     if (raw.isEmpty) {
@@ -349,6 +342,36 @@ class _VideoPlayerViewState extends State<VideoPlayerView> {
     }
   }
 
+  void _adoptPresetController(VideoPlayerController c) {
+    _controller = c;
+    c.addListener(_onVideoTick);
+
+    final val = c.value;
+    final ar = val.aspectRatio;
+    if (ar.isFinite && ar >= 0.4 && ar <= 3.2) {
+      widget.onAspectRatio?.call(ar);
+    }
+
+    _update(() {
+      _loading = false;
+      _useWebView = false;
+      _progress = 1.0;
+      _loadSub = 'Ready';
+      _position = val.position;
+      _duration = val.duration;
+      _buffered = val.buffered.isNotEmpty ? val.buffered.last.end : Duration.zero;
+      _isPlaying = val.isPlaying;
+      _muted = val.volume == 0;
+      _showBigPlay = !val.isPlaying;
+    });
+    _scheduleHide();
+    _setAutoPip(true);
+
+    _saveTimer = Timer.periodic(const Duration(seconds: 5), (_) {
+      _savePosition();
+    });
+  }
+
   String _wrapHtml(String content) {
     return '''
 <!DOCTYPE html>
@@ -383,8 +406,6 @@ $content
 ''';
   }
 
-  /// ✅ Direct video WebView fallback HTML — browser controls nahi, JS bridge se custom UI chalega
-  /// ✅ English subtitle auto-enable (best effort) added
   String _wrapDirectVideoHtml(String url, int startAt) {
     final escUrl = _escapeHtmlAttr(url);
     return '''
@@ -395,40 +416,22 @@ $content
 <style>
 html,body{margin:0;padding:0;background:#000;width:100%;height:100%;overflow:hidden;}
 video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;background:#000;}
-video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
 </style>
 </head>
 <body>
-<video id="ahv" src="$escUrl" playsinline webkit-playsinline autoplay preload="auto" crossorigin="anonymous"></video>
+<video id="ahv" src="$escUrl" playsinline webkit-playsinline autoplay preload="auto"></video>
 <script>
 (function(){
   var v = document.getElementById('ahv');
   var startAt = $startAt;
   var lastT = 0;
   function send(msg){ try { PipBridge.postMessage(msg); } catch(e){} }
-
-  // ✅ English subtitle auto-enable (best effort)
-  function enableEnglishSubs(){
-    try {
-      if (!v.textTracks) return;
-      for (var i = 0; i < v.textTracks.length; i++) {
-        var t = v.textTracks[i];
-        var lang = (t.language || '').toLowerCase();
-        var label = (t.label || '').toLowerCase();
-        if (lang.indexOf('en') === 0 || label.indexOf('english') !== -1 || label === 'eng') {
-          t.mode = 'showing';
-        }
-      }
-    } catch(e){}
-  }
-
   function meta(){
     if (startAt > 5 && isFinite(v.duration) && v.duration > startAt + 10) {
       try { v.currentTime = startAt; } catch(e){}
       startAt = 0;
     }
     send('meta|' + (v.videoWidth||16) + '|' + (v.videoHeight||9) + '|' + (isFinite(v.duration)? v.duration : 0));
-    enableEnglishSubs();
   }
   v.addEventListener('loadedmetadata', meta);
   v.addEventListener('durationchange', meta);
@@ -458,10 +461,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
       if (p2 && p2.catch) p2.catch(function(){ send('need_tap'); });
     });
   }
-  // subtitle retry (tracks may load late)
-  setTimeout(enableEnglishSubs, 1500);
-  setTimeout(enableEnglishSubs, 4000);
-  setInterval(enableEnglishSubs, 8000);
 })();
 </script>
 </body>
@@ -515,17 +514,13 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
             });
             _scheduleHide();
             _setAutoPip(true);
-            _setWakelock(true); // ✅ keep screen on
           } else if (msg == 'pause') {
             _update(() {
               _isPlaying = false;
-              if (_webCustomControls && !_loading) {
-                _showBigPlay = true;
-              }
+              if (!_loading) _showBigPlay = true;
             });
             _hideTimer?.cancel();
             _setAutoPip(false);
-            _setWakelock(false); // ✅
           } else if (msg == 'ended') {
             _update(() {
               _isPlaying = false;
@@ -533,7 +528,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
             });
             _clearPosition();
             _setAutoPip(false);
-            _setWakelock(false); // ✅
             widget.onEnded?.call();
           } else if (msg == 'waiting') {
             _update(() => _loadSub = 'Buffering…');
@@ -562,7 +556,7 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (_) {
-            if (!_webCustomControls) {
+            if (!_webCustomControlsEnabled) {
               _update(() => _loading = false);
             }
             _applyWebViewPipLayout(widget.isPip);
@@ -578,6 +572,9 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
     }
     return controller;
   }
+
+  // ignore: unused_element
+  bool get _webCustomControlsEnabled => false;
 
   void _applyWebViewPipLayout(bool isPip) {
     if (_webController == null || !_useWebView) return;
@@ -612,7 +609,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   }
 
   Future<void> _startWebViewHtml(String html) async {
-    _webCustomControls = false;
     _webController = await _createWebController();
     await _webController!.loadHtmlString(html);
     _update(() {
@@ -622,7 +618,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   }
 
   Future<void> _startWebViewUrl(String url) async {
-    _webCustomControls = false;
     _webController = await _createWebController();
     final content =
         '<iframe src="$url" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>';
@@ -633,7 +628,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
     });
   }
 
-  /// ✅ Direct video WebView fallback WITH custom native-like controls
   Future<void> _startWebViewVideo(String url) async {
     int savedPos = 0;
     try {
@@ -641,7 +635,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
       savedPos = prefs.getInt('ah_pos_${widget.videoId}') ?? 0;
     } catch (_) {}
 
-    _webCustomControls = true;
     _webController = await _createWebController();
     final html = _wrapDirectVideoHtml(url, savedPos);
     await _webController!.loadHtmlString(html);
@@ -662,7 +655,7 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
     _initTimeout?.cancel();
     _initTimeout = Timer(const Duration(seconds: 10), () {
       if (!mounted) return;
-      if (_loading && _webCustomControls) {
+      if (_loading) {
         _update(() {
           _loading = false;
           _showBigPlay = true;
@@ -682,7 +675,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
     debugPrint('Auto fallback to WebView: $reason');
 
     _setAutoPip(false);
-    _setWakelock(false); // ✅
     _controller?.removeListener(_onVideoTick);
     _controller?.dispose();
     _controller = null;
@@ -696,7 +688,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
       _loading = true;
       _error = null;
       _useWebView = false;
-      _webCustomControls = false;
       _loadSub = 'Switching to WebView player…';
       _progress = 0.6;
     });
@@ -815,7 +806,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   void _showPlaybackError(String msg) {
     _initTimeout?.cancel();
     _setAutoPip(false);
-    _setWakelock(false); // ✅
     _update(() {
       _loading = false;
       _error = msg;
@@ -851,7 +841,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
         });
         _scheduleHide();
         _setAutoPip(true);
-        _setWakelock(true); // ✅
       } else if (_isPlaying && !val.isPlaying) {
         _update(() {
           _isPlaying = false;
@@ -859,7 +848,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
         });
         _hideTimer?.cancel();
         _setAutoPip(false);
-        _setWakelock(false); // ✅
       }
     }
 
@@ -876,13 +864,12 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
         dur > Duration.zero) {
       _clearPosition();
       _setAutoPip(false);
-      _setWakelock(false); // ✅
       widget.onEnded?.call();
     }
   }
 
   Future<void> _savePosition() async {
-    if (_useWebView && _webCustomControls) {
+    if (_useWebView) {
       if (_position.inSeconds > 5) {
         try {
           final prefs = await SharedPreferences.getInstance();
@@ -913,7 +900,7 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   void _scheduleHide() {
     _hideTimer?.cancel();
     if (!_isPlaying) return;
-    if (_controller == null && !(_useWebView && _webCustomControls)) return;
+    if (_controller == null && !_useWebView) return;
     _hideTimer = Timer(const Duration(milliseconds: 2800), () {
       if (mounted && _isPlaying) _update(() => _controlsVisible = false);
     });
@@ -925,9 +912,10 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   }
 
   void _togglePlay() {
-    if (_useWebView && _webCustomControls) {
+    if (_useWebView) {
       if (_mutedFallback) _unmute();
-      _webJs('(function(){var v=document.getElementById("ahv"); if(!v)return; if(v.paused){v.play().catch(function(){});}else{v.pause();}})();');
+      _webController?.runJavaScript(
+          '(function(){var v=document.getElementById("ahv"); if(!v)return; if(v.paused){v.play().catch(function(){});}else{v.pause();}})();');
       _showControlsTemporarily();
       return;
     }
@@ -936,19 +924,18 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
     if (c.value.isPlaying) {
       c.pause();
       _setAutoPip(false);
-      _setWakelock(false); // ✅
     } else {
       if (_mutedFallback) _unmute();
       c.play();
       _setAutoPip(true);
-      _setWakelock(true); // ✅
     }
     _showControlsTemporarily();
   }
 
   void _unmute() {
-    if (_useWebView && _webCustomControls) {
-      _webJs('(function(){var v=document.getElementById("ahv"); if(v){v.muted=false; v.volume=1; var p=v.play(); if(p&&p.catch)p.catch(function(){});}})();');
+    if (_useWebView) {
+      _webController?.runJavaScript(
+          '(function(){var v=document.getElementById("ahv"); if(v){v.muted=false; v.volume=1; var p=v.play(); if(p&&p.catch)p.catch(function(){});}})();');
       _update(() {
         _mutedFallback = false;
         _showUnmuteChip = false;
@@ -967,8 +954,9 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   }
 
   void _seekRelative(int seconds) {
-    if (_useWebView && _webCustomControls) {
-      _webJs('(function(){var v=document.getElementById("ahv"); if(v && isFinite(v.duration)){ var t=v.currentTime + ($seconds); if(t<0)t=0; if(t>v.duration)t=v.duration; v.currentTime=t; }})();');
+    if (_useWebView) {
+      _webController?.runJavaScript(
+          '(function(){var v=document.getElementById("ahv"); if(v && isFinite(v.duration)){ var t=v.currentTime + ($seconds); if(t<0)t=0; if(t>v.duration)t=v.duration; v.currentTime=t; }})();');
       _showControlsTemporarily();
       return;
     }
@@ -985,8 +973,9 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   void _cycleSpeed() {
     _speedIdx = (_speedIdx + 1) % _speedList.length;
     final s = _speedList[_speedIdx];
-    if (_useWebView && _webCustomControls) {
-      _webJs('(function(){var v=document.getElementById("ahv"); if(v){v.playbackRate=$s;}})();');
+    if (_useWebView) {
+      _webController?.runJavaScript(
+          '(function(){var v=document.getElementById("ahv"); if(v){v.playbackRate=$s;}})();');
     } else {
       _controller?.setPlaybackSpeed(s);
     }
@@ -996,8 +985,9 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
 
   void _toggleMute() {
     final newMuted = !(_muted || _mutedFallback);
-    if (_useWebView && _webCustomControls) {
-      _webJs('(function(){var v=document.getElementById("ahv"); if(v){v.muted=${newMuted ? 'true' : 'false'}; v.volume=${newMuted ? '0' : '1'};}})();');
+    if (_useWebView) {
+      _webController?.runJavaScript(
+          '(function(){var v=document.getElementById("ahv"); if(v){v.muted=${newMuted ? 'true' : 'false'}; v.volume=${newMuted ? '0' : '1'};}})();');
       _update(() {
         _muted = newMuted;
         if (!newMuted) {
@@ -1026,9 +1016,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
         _showToast('Play video first to use PiP');
         return;
       }
-    } else if (!_webCustomControls) {
-      _showToast('PiP not supported for embed player');
-      return;
     }
     if (_isFullscreen) _exitFullscreen();
     try {
@@ -1184,7 +1171,6 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
   void dispose() {
     _initTimeout?.cancel();
     _setAutoPip(false);
-    _setWakelock(false); // ✅
     _hideTimer?.cancel();
     _saveTimer?.cancel();
     if (_fsOverlay != null) {
@@ -1232,8 +1218,7 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
 
           if (_error == null &&
               _useWebView &&
-              _webController != null &&
-              !_webCustomControls)
+              _webController != null)
             Positioned(
               top: 8,
               right: 8,
@@ -1256,7 +1241,7 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
               ),
             ),
 
-          if (_showCustomUi)
+          if ((_controller != null && !_useWebView) || _useWebView)
             Positioned.fill(
               bottom: 70,
               child: LayoutBuilder(
@@ -1267,7 +1252,7 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
               ),
             ),
 
-          if (_showUnmuteChip && _showCustomUi)
+          if (_showUnmuteChip)
             Positioned(
               top: 12,
               left: 0,
@@ -1300,19 +1285,19 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
               ),
             ),
 
-          if (_showBigPlay && !_loading && _showCustomUi)
+          if (_showBigPlay && !_loading && _error == null)
             Positioned.fill(
               child: GestureDetector(
                 onTap: () {
                   _update(() => _showBigPlay = false);
                   if (_mutedFallback) _unmute();
-                  if (_useWebView && _webCustomControls) {
-                    _webJs('(function(){var v=document.getElementById("ahv"); if(v){v.play().catch(function(){});}})();');
+                  if (_useWebView) {
+                    _webController?.runJavaScript(
+                        '(function(){var v=document.getElementById("ahv"); if(v){v.play().catch(function(){});}})();');
                   } else {
                     _controller?.play();
                   }
                   _setAutoPip(true);
-                  _setWakelock(true); // ✅
                 },
                 child: Container(
                   color: Colors.black.withOpacity(0.35),
@@ -1361,7 +1346,12 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
           if (_loading && _error == null)
             Positioned.fill(child: _buildLoader()),
 
-          if (!_loading && _showCustomUi)
+          if (!_loading &&
+              _error == null &&
+              ((!_useWebView &&
+                      _controller != null &&
+                      _controller!.value.isInitialized) ||
+                  _useWebView))
             Positioned(
               left: 0,
               right: 0,
@@ -1686,8 +1676,9 @@ video::cue { background: rgba(0,0,0,0.75); color: #fff; font-size: 18px; }
             width <= 0 ? 0 : (dx / width).clamp(0.0, 1.0);
 
         void seekToFraction(double f) {
-          if (_useWebView && _webCustomControls) {
-            _webJs('(function(){var v=document.getElementById("ahv"); if(v && isFinite(v.duration)){ v.currentTime = $f * v.duration; }})();');
+          if (_useWebView) {
+            _webController?.runJavaScript(
+                '(function(){var v=document.getElementById("ahv"); if(v && isFinite(v.duration)){ v.currentTime = $f * v.duration; }})();');
             return;
           }
           final c = _controller;
