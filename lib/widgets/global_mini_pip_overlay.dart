@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:video_player/video_player.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 import '../screens/watch_screen.dart';
 import '../services/mini_player_manager.dart';
 
@@ -32,10 +33,26 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
   }
 
   void _expand() {
-    final c = _manager.detachController();
     final v = _manager.video;
-    if (c == null || v == null) return;
+    if (v == null) return;
 
+    if (_manager.isWebMode) {
+      final wc = _manager.detachWebController();
+      if (wc == null) return;
+      widget.navigatorKey.currentState?.push(
+        MaterialPageRoute(
+          builder: (_) => WatchScreen(
+            videoId: v.id,
+            presetWebController: wc,
+            presetVideo: v,
+          ),
+        ),
+      );
+      return;
+    }
+
+    final c = _manager.detachController();
+    if (c == null) return;
     widget.navigatorKey.currentState?.push(
       MaterialPageRoute(
         builder: (_) => WatchScreen(
@@ -62,18 +79,16 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
     final minX = 8.0;
     final maxX = (size.width - width - 8).clamp(8.0, double.infinity);
     final minY = padding.top + 12.0;
-    final maxY = (size.height - height - padding.bottom - 24).clamp(
-      minY,
-      double.infinity,
-    );
+    final maxY = (size.height - height - padding.bottom - 24)
+        .clamp(minY, double.infinity);
 
-    // ✅ Default: Right-Bottom corner
     double x;
     double y;
     if (_manager.hasCustomPosition) {
       x = _manager.position.dx.clamp(minX, maxX);
       y = _manager.position.dy.clamp(minY, maxY);
     } else {
+      // ✅ Right-Bottom corner default
       x = maxX;
       y = maxY;
     }
@@ -112,7 +127,9 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
               child: Stack(
                 fit: StackFit.expand,
                 children: [
-                  if (_manager.controller != null &&
+                  if (_manager.isWebMode && _manager.webController != null)
+                    WebViewWidget(controller: _manager.webController!)
+                  else if (_manager.controller != null &&
                       _manager.controller!.value.isInitialized)
                     FittedBox(
                       fit: BoxFit.contain,
@@ -123,7 +140,6 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
                       ),
                     ),
 
-                  // Tap to expand into WatchScreen
                   Positioned.fill(
                     child: GestureDetector(
                       behavior: HitTestBehavior.translucent,
@@ -131,7 +147,6 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
                     ),
                   ),
 
-                  // Close
                   Positioned(
                     top: 6,
                     right: 6,
@@ -151,7 +166,6 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
                     ),
                   ),
 
-                  // Play/Pause
                   Positioned(
                     bottom: 8,
                     left: 8,
@@ -178,7 +192,6 @@ class _GlobalMiniPipOverlayState extends State<GlobalMiniPipOverlay> {
                     ),
                   ),
 
-                  // Expand
                   Positioned(
                     bottom: 10,
                     right: 8,
