@@ -26,27 +26,23 @@ class AdManager {
   static const String _ua =
       'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 
-  /// Fetches a pre-roll ad from the VAST tag.
-  /// Supports VAST Wrapper resolution up to 3 levels deep.
   Future<AdData?> fetchPreRollAd({int depth = 0}) async {
     if (depth > 3) return null;
-
     try {
       final res = await http
           .get(Uri.parse(vastUrl), headers: {'User-Agent': _ua})
           .timeout(const Duration(seconds: 6));
 
       if (res.statusCode != 200 || res.body.trim().isEmpty) return null;
-
       return _parseVast(res.body, depth: depth);
     } catch (e) {
-      debugPrint('VAST fetch error (depth $depth): $e');
+      debugPrint('VAST fetch error: $e');
       return null;
     }
   }
 
   Future<AdData?> _parseVast(String xml, {int depth = 0}) async {
-    // ---- 1. MediaFile extraction (prefer MP4) ----
+    // 1. MediaFile extraction (prefer MP4)
     final mediaMatches = RegExp(
       r'<MediaFile[^>]*>([^<]+)</MediaFile>',
       caseSensitive: false,
@@ -66,15 +62,14 @@ class AdManager {
     selectedMedia ??=
         mediaMatches.isNotEmpty ? mediaMatches.first.group(1)?.trim() : null;
 
-    // ---- 2. Wrapper fallback: follow VASTAdTagURI ----
+    // 2. Wrapper fallback
     if (selectedMedia == null || !selectedMedia.startsWith('http')) {
       final wrapperUri = RegExp(
         r'<VASTAdTagURI[^>]*>(?:<!\[CDATA\[)?([^\]<]+)(?:\]\]>)?</VASTAdTagURI>',
         caseSensitive: false,
       ).firstMatch(xml)?.group(1)?.trim();
 
-      if (wrapperUri != null && wrapperUri.startsWith('http')) {
-        if (depth >= 3) return null;
+      if (wrapperUri != null && wrapperUri.startsWith('http') && depth < 3) {
         try {
           final res = await http
               .get(Uri.parse(wrapperUri), headers: {'User-Agent': _ua})
@@ -89,7 +84,7 @@ class AdManager {
       return null;
     }
 
-    // ---- 3. Skip offset ----
+    // 3. Skip offset
     int skipSec = 5;
     final skipMatch = RegExp(
       r'''skipoffset\s*=\s*["']([^"']+)["']''',
@@ -115,7 +110,7 @@ class AdManager {
       }
     }
 
-    // ---- 4. Duration ----
+    // 4. Duration
     int durSec = 15;
     final durMatch = RegExp(
       r'<Duration>([^<]+)</Duration>',
@@ -130,7 +125,7 @@ class AdManager {
       }
     }
 
-    // ---- 5. Impressions ----
+    // 5. Impressions
     final impMatches = RegExp(
       r'<Impression[^>]*>(?:<!\[CDATA\[)?([^\]<]+)(?:\]\]>)?</Impression>',
       caseSensitive: false,
@@ -140,7 +135,7 @@ class AdManager {
         .where((e) => e.startsWith('http'))
         .toList();
 
-    // ---- 6. Tracking events (start, complete) ----
+    // 6. Tracking events
     final trackingEvents = <String>[];
     final trackRegex = RegExp(
       r'''<Tracking\s+[^>]*event\s*=\s*["'](start|firstQuartile|midpoint|thirdQuartile|complete)["'][^>]*>(?:<!\[CDATA\[)?([^\]<]+)(?:\]\]>)?</Tracking>''',
@@ -151,7 +146,7 @@ class AdManager {
       if (url.startsWith('http')) trackingEvents.add(url);
     }
 
-    // ---- 7. ClickThrough ----
+    // 7. ClickThrough
     String? clickThrough;
     final clickMatch = RegExp(
       r'<ClickThrough[^>]*>(?:<!\[CDATA\[)?([^\]<]+)(?:\]\]>)?</ClickThrough>',
@@ -172,11 +167,12 @@ class AdManager {
     );
   }
 
-  /// Fires a tracking beacon silently in the background.
   void fireBeacon(String url) {
     if (!url.startsWith('http')) return;
-    http.get(Uri.parse(url), headers: {'User-Agent': _ua}).catchError(
-          (_) => http.Response('', 200),
-        );
+    try {
+      http.get(Uri.parse(url), headers: {'User-Agent': _ua}).catchError(
+            (_) => http.Response('', 200),
+          );
+    } catch (_) {}
   }
 }
