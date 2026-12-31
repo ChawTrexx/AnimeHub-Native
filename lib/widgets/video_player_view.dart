@@ -69,6 +69,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   int _adSkipCountdown = 5;
   Timer? _adSkipTimer;
   bool _adChecked = false;
+  VoidCallback? _pendingAdProceed;
   bool _adImpressionFired = false;
   bool _adStartTracked = false;
   bool _adMidTracked = false;
@@ -125,6 +126,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       _disposeMedia();
       _disposeAd();
       _adChecked = false;
+      _pendingAdProceed = null;
       _init();
     }
     if (oldWidget.isPip != widget.isPip) {
@@ -151,6 +153,8 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     }
 
     _adChecked = true;
+    _pendingAdProceed = onProceed;
+
     _update(() {
       _loading = true;
       _loadSub = 'Loading ad…';
@@ -159,25 +163,52 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     final ad = await _adManager.fetchPreRollAd();
     if (!mounted) return;
 
-    if (ad == null || ad.mediaUrl.isEmpty) {
-      onProceed();
+    if (ad == null || ad.mediaUrls.isEmpty) {
+      debugPrint('No ad available, proceeding to main video');
+      final cb = _pendingAdProceed;
+      _pendingAdProceed = null;
+      cb?.call();
+      return;
+    }
+
+    VideoPlayerController? adCtrl;
+    for (final url in ad.mediaUrls) {
+      if (!mounted) return;
+      try {
+        debugPrint('Trying ad url: $url');
+        final ctrl = VideoPlayerController.networkUrl(
+          Uri.parse(url),
+          videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
+          httpHeaders: {'User-Agent': _ua},
+        );
+        await ctrl.initialize().timeout(const Duration(seconds: 8));
+        if (!mounted) {
+          try {
+            ctrl.dispose();
+          } catch (_) {}
+          return;
+        }
+        if (ctrl.value.isInitialized && !ctrl.value.hasError) {
+          adCtrl = ctrl;
+          break;
+        }
+        try {
+          ctrl.dispose();
+        } catch (_) {}
+      } catch (e) {
+        debugPrint('Ad candidate failed: $url -> $e');
+      }
+    }
+
+    if (adCtrl == null) {
+      debugPrint('All ad candidates failed, proceeding to main video');
+      final cb = _pendingAdProceed;
+      _pendingAdProceed = null;
+      cb?.call();
       return;
     }
 
     try {
-      final adCtrl = VideoPlayerController.networkUrl(
-        Uri.parse(ad.mediaUrl),
-        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
-        httpHeaders: {'User-Agent': _ua},
-      );
-
-      await adCtrl.initialize();
-      if (!mounted) {
-        adCtrl.dispose();
-        onProceed();
-        return;
-      }
-
       _currentAd = ad;
       _adController = adCtrl;
       _isAdPlaying = true;
@@ -186,6 +217,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       _adMidTracked = false;
       _adCompleteTracked = false;
       _adSkipCountdown = ad.skipAfterSeconds;
+
       _update(() {
         _loading = false;
       });
@@ -211,11 +243,12 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
 
       Future.delayed(Duration(seconds: ad.durationSeconds + 10), () {
         if (mounted && _isAdPlaying && _adController == adCtrl) {
-          _finishAd(onProceed);
+          _finishAdAndProceed();
         }
       });
-    } catch (_) {
-      onProceed();
+    } catch (e) {
+      debugPrint('Ad playback error: $e');
+      _finishAdAndProceed();
     }
   }
 
@@ -251,7 +284,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     final val = c.value;
 
     if (val.hasError) {
-      _finishAd(() => _init());
+      _finishAdAndProceed();
       return;
     }
 
@@ -270,12 +303,24 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
         val.duration > Duration.zero &&
         val.position >= val.duration) {
       _fireAdTrackingOnce('complete');
-      _finishAd(() => _init());
+      _finishAdAndProceed();
     }
   }
 
   void _skipAd() {
-    _finishAd(() => _init());
+    _finishAdAndProceed();
+  }
+
+  void _finishAdAndProceed() {
+    final cb = _pendingAdProceed;
+    _pendingAdProceed = null;
+    _finishAd(() {
+      if (cb != null) {
+        cb();
+      } else if (mounted) {
+        _init();
+      }
+    });
   }
 
   void _finishAd(VoidCallback onDone) {
@@ -1548,6 +1593,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     _setAutoPip(false);
     _stopWebPolling();
     _disposeAd();
+    _pendingAdProceed = null;
     if (!_detachedForMiniPip) {
       _stopWebVideo();
     }
