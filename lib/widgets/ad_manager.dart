@@ -51,7 +51,6 @@ class AdManager {
   }
 
   Future<AdData?> _parseVast(String xml, {int depth = 0}) async {
-    // 1) MediaFile extraction — supports CDATA, whitespace, newlines
     final mediaMatches = RegExp(
       r'<MediaFile[^>]*>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</MediaFile>',
       caseSensitive: false,
@@ -77,7 +76,6 @@ class AdManager {
           lowerTag.contains('mpegurl')) {
         priority = 1;
       }
-      // Prefer https over http
       if (lowerUrl.startsWith('http://')) priority += 5;
 
       candidates.add(MapEntry(rawUrl, priority));
@@ -86,7 +84,6 @@ class AdManager {
     candidates.sort((a, b) => a.value.compareTo(b.value));
     final mediaUrls = candidates.map((e) => e.key).toList();
 
-    // 2) Wrapper fallback
     if (mediaUrls.isEmpty) {
       final wrapperUri = RegExp(
         r'<VASTAdTagURI[^>]*>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</VASTAdTagURI>',
@@ -119,7 +116,6 @@ class AdManager {
       return null;
     }
 
-    // 3) Skip offset
     int skipSec = 5;
     final skipMatch = RegExp(
       r'''skipoffset\s*=\s*["']([^"']+)["']''',
@@ -145,7 +141,6 @@ class AdManager {
       }
     }
 
-    // 4) Duration (CDATA safe)
     int durSec = 15;
     final durMatch = RegExp(
       r'<Duration[^>]*>\s*(?:<!\[CDATA\[)?\s*([0-9:.]+)\s*(?:\]\]>)?\s*</Duration>',
@@ -162,7 +157,6 @@ class AdManager {
     }
     if (durSec <= 0) durSec = 15;
 
-    // 5) Impressions (CDATA + whitespace safe)
     final impMatches = RegExp(
       r'<Impression[^>]*>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</Impression>',
       caseSensitive: false,
@@ -173,7 +167,6 @@ class AdManager {
         .where((e) => e.startsWith('http'))
         .toList();
 
-    // 6) Tracking events
     final trackingEvents = <String>[];
     final trackRegex = RegExp(
       r'''<Tracking\s+[^>]*event\s*=\s*["'](start|firstQuartile|midpoint|thirdQuartile|complete)["'][^>]*>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</Tracking>''',
@@ -185,7 +178,6 @@ class AdManager {
       if (url.startsWith('http')) trackingEvents.add(url);
     }
 
-    // 7) ClickThrough
     String? clickThrough;
     final clickMatch = RegExp(
       r'<ClickThrough[^>]*>\s*(?:<!\[CDATA\[)?\s*(.*?)\s*(?:\]\]>)?\s*</ClickThrough>',
