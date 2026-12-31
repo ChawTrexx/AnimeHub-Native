@@ -7,6 +7,7 @@ import 'package:floating/floating.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:video_player/video_player.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:webview_flutter_android/webview_flutter_android.dart';
 import '../services/grouping.dart';
@@ -64,6 +65,10 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
 
   // Ad states
   VideoPlayerController? _adController;
+  WebViewController? _adWebController;
+  bool _useWebViewAd = false;
+  bool _adWebReady = false;
+  bool _adNeedsTap = false;
   AdData? _currentAd;
   bool _isAdPlaying = false;
   int _adSkipCountdown = 5;
@@ -81,6 +86,8 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
   bool _showUnmuteChip = false;
   bool _isFullscreen = false;
   OverlayEntry? _fsOverlay;
+
+  bool _wakelockOn = false;
 
   double _progress = 0.30;
   String _loadSub = 'Connecting…';
@@ -140,6 +147,20 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     _fsOverlay?.markNeedsBuild();
   }
 
+  Future<void> _setWakelock(bool enable) async {
+    if (_wakelockOn == enable) return;
+    _wakelockOn = enable;
+    try {
+      if (enable) {
+        await WakelockPlus.enable();
+      } else {
+        await WakelockPlus.disable();
+      }
+    } catch (e) {
+      debugPrint('Wakelock error: $e');
+    }
+  }
+
   // ---------------- AD LOGIC ----------------
 
   Future<void> _startPreRollIfNeeded(VoidCallback onProceed) async {
@@ -154,6 +175,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
 
     _adChecked = true;
     _pendingAdProceed = onProceed;
+    _setWakelock(true);
 
     _update(() {
       _loading = true;
@@ -171,17 +193,18 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
       return;
     }
 
+    // 1) Try native ExoPlayer first
     VideoPlayerController? adCtrl;
     for (final url in ad.mediaUrls) {
       if (!mounted) return;
       try {
-        debugPrint('Trying ad url: $url');
+        debugPrint('Trying native ad url: $url');
         final ctrl = VideoPlayerController.networkUrl(
           Uri.parse(url),
           videoPlayerOptions: VideoPlayerOptions(mixWithOthers: true),
           httpHeaders: {'User-Agent': _ua},
         );
-        await ctrl.initialize().timeout(const Duration(seconds: 8));
+        await ctrl.initialize().timeout(const Duration(seconds: 6));
         if (!mounted) {
           try {
             ctrl.dispose();
@@ -196,60 +219,259 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
           ctrl.dispose();
         } catch (_) {}
       } catch (e) {
-        debugPrint('Ad candidate failed: $url -> $e');
+        debugPrint('Native ad candidate failed: $url -> $e');
       }
     }
 
-    if (adCtrl == null) {
-      debugPrint('All ad candidates failed, proceeding to main video');
+    if (adCtrl != null) {
+      try {
+        _currentAd = ad;
+        _adController = adCtrl;
+        _useWebViewAd = false;
+        _isAdPlaying = true;
+        _adImpressionFired = false;
+        _adStartTracked = false;
+        _adMidTracked = false;
+        _adCompleteTracked = false;
+        _adSkipCountdown = ad.skipAfterSeconds;
+
+        _update(() {
+          _loading = false;
+        });
+
+        adCtrl.addListener(_onAdTick);
+        await adCtrl.setVolume(1);
+        await adCtrl.play();
+
+        _startAdSkipTimer();
+
+        Future.delayed(Duration(seconds: ad.durationSeconds + 10), () {
+          if (mounted && _isAdPlaying && _adController == adCtrl) {
+            _finishAdAndProceed();
+          }
+        });
+        return;
+      } catch (e) {
+        debugPrint('Native ad play error: $e');
+        try {
+          adCtrl.removeListener(_onAdTick);
+          adCtrl.dispose();
+        } catch (_) {}
+        _adController = null;
+      }
+    }
+
+    // 2) Fallback to WebView ad
+    debugPrint('Native ad failed, falling back to WebView ad');
+    final ok = await _startWebViewAd(ad);
+    if (!ok) {
       final cb = _pendingAdProceed;
       _pendingAdProceed = null;
       cb?.call();
-      return;
     }
+  }
 
+  void _startAdSkipTimer() {
+    _adSkipTimer?.cancel();
+    if (_adSkipCountdown >= 9999) return;
+    _adSkipTimer = Timer.periodic(const Duration(seconds: 1), (t) {
+      if (!mounted || !_isAdPlaying) {
+        t.cancel();
+        return;
+      }
+      if (_adSkipCountdown > 0) {
+        _update(() => _adSkipCountdown--);
+      } else {
+        t.cancel();
+      }
+    });
+  }
+
+  String _wrapAdHtml(List<String> urls, int durationSec) {
+    final urlsJson = jsonEncode(urls);
+    return '''
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<style>
+html,body{margin:0;padding:0;background:#000;width:100%;height:100%;overflow:hidden;}
+video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;background:#000;}
+</style>
+</head>
+<body>
+<video id="ahv" playsinline webkit-playsinline autoplay preload="auto"></video>
+<script>
+(function(){
+  var urls = $urlsJson;
+  var idx = 0;
+  var lastT = 0;
+  var v = document.getElementById('ahv');
+  function send(msg){ try { AdBridge.postMessage(msg); } catch(e){} }
+  function tryPlay(){
+    v.muted = false;
+    var p = v.play();
+    if (p && p.catch) {
+      p.catch(function(){
+        v.muted = true;
+        send('muted_fallback');
+        var p2 = v.play();
+        if (p2 && p2.catch) p2.catch(function(){ send('need_tap'); });
+      });
+    }
+  }
+  function loadNext(){
+    if (idx >= urls.length) { send('all_failed'); return; }
+    var url = urls[idx++];
+    try { v.src = url; v.load(); tryPlay(); } catch(e) { send('all_failed'); }
+  }
+  v.addEventListener('loadedmetadata', function(){
+    send('meta|' + (v.videoWidth||16) + '|' + (v.videoHeight||9) + '|' + (isFinite(v.duration)? v.duration : $durationSec));
+  });
+  v.addEventListener('canplay', function(){ send('canplay'); });
+  v.addEventListener('play', function(){ send('play'); });
+  v.addEventListener('playing', function(){ send('play'); });
+  v.addEventListener('pause', function(){ send('pause'); });
+  v.addEventListener('waiting', function(){ send('waiting'); });
+  v.addEventListener('ended', function(){ send('ended'); });
+  v.addEventListener('error', function(){
+    send('error|' + (v.error ? v.error.code : 0));
+    loadNext();
+  });
+  v.addEventListener('timeupdate', function(){
+    var now = Date.now();
+    if (now - lastT < 250) return;
+    lastT = now;
+    send('time|' + (v.currentTime||0) + '|' + (isFinite(v.duration)? v.duration : 0));
+  });
+  loadNext();
+})();
+</script>
+</body>
+</html>
+''';
+  }
+
+  Future<bool> _startWebViewAd(AdData ad) async {
     try {
+      _update(() {
+        _loading = false;
+        _isAdPlaying = true;
+        _useWebViewAd = true;
+        _adWebReady = false;
+        _adNeedsTap = false;
+        _mutedFallback = false;
+        _showUnmuteChip = false;
+        _muted = false;
+      });
+
+      final controller = WebViewController()
+        ..setJavaScriptMode(JavaScriptMode.unrestricted)
+        ..setBackgroundColor(Colors.black)
+        ..setUserAgent(_ua)
+        ..addJavaScriptChannel(
+          'AdBridge',
+          onMessageReceived: (JavaScriptMessage message) {
+            _onAdWebMessage(message.message);
+          },
+        )
+        ..setNavigationDelegate(
+          NavigationDelegate(
+            onPageFinished: (_) {},
+            onWebResourceError: (err) =>
+                debugPrint('Ad WebView resource error: ${err.description}'),
+          ),
+        );
+
+      if (controller.platform is AndroidWebViewController) {
+        final android = controller.platform as AndroidWebViewController;
+        try {
+          await android.setMediaPlaybackRequiresUserGesture(false);
+        } catch (_) {}
+      }
+
+      _adWebController = controller;
       _currentAd = ad;
-      _adController = adCtrl;
-      _isAdPlaying = true;
       _adImpressionFired = false;
       _adStartTracked = false;
       _adMidTracked = false;
       _adCompleteTracked = false;
       _adSkipCountdown = ad.skipAfterSeconds;
 
-      _update(() {
-        _loading = false;
-      });
-
-      adCtrl.addListener(_onAdTick);
-      await adCtrl.setVolume(1);
-      await adCtrl.play();
-
-      _adSkipTimer?.cancel();
-      if (_adSkipCountdown < 9999) {
-        _adSkipTimer = Timer.periodic(const Duration(seconds: 1), (t) {
-          if (!mounted || !_isAdPlaying) {
-            t.cancel();
-            return;
-          }
-          if (_adSkipCountdown > 0) {
-            _update(() => _adSkipCountdown--);
-          } else {
-            t.cancel();
-          }
-        });
+      await controller.loadHtmlString(_wrapAdHtml(ad.mediaUrls, ad.durationSeconds));
+      if (!mounted || !_isAdPlaying || _adWebController != controller) {
+        _stopAdWebVideo();
+        return false;
       }
 
-      Future.delayed(Duration(seconds: ad.durationSeconds + 10), () {
-        if (mounted && _isAdPlaying && _adController == adCtrl) {
+      _startAdSkipTimer();
+
+      Future.delayed(Duration(seconds: ad.durationSeconds + 15), () {
+        if (mounted &&
+            _isAdPlaying &&
+            _useWebViewAd &&
+            _adWebController == controller) {
           _finishAdAndProceed();
         }
       });
+
+      return true;
     } catch (e) {
-      debugPrint('Ad playback error: $e');
-      _finishAdAndProceed();
+      debugPrint('WebView ad init failed: $e');
+      _disposeAd();
+      return false;
     }
+  }
+
+  void _onAdWebMessage(String msg) {
+    if (!mounted) return;
+    if (msg.startsWith('meta|')) {
+      _update(() => _adWebReady = true);
+    } else if (msg == 'canplay') {
+      _update(() => _adWebReady = true);
+    } else if (msg == 'play') {
+      _setWakelock(true);
+      _fireAdImpressionOnce();
+      _fireAdTrackingOnce('start');
+      _update(() => _adWebReady = true);
+    } else if (msg == 'pause') {
+      _setWakelock(false);
+    } else if (msg.startsWith('time|')) {
+      final parts = msg.split('|');
+      if (parts.length >= 3) {
+        final pos = double.tryParse(parts[1]) ?? 0;
+        final dur = double.tryParse(parts[2]) ?? 0;
+        if (dur > 0 && pos >= dur / 2) {
+          _fireAdTrackingOnce('midpoint');
+        }
+      }
+    } else if (msg == 'ended') {
+      _fireAdTrackingOnce('complete');
+      _finishAdAndProceed();
+    } else if (msg == 'all_failed') {
+      debugPrint('WebView ad all URLs failed');
+      _finishAdAndProceed();
+    } else if (msg == 'muted_fallback') {
+      _update(() {
+        _mutedFallback = true;
+        _showUnmuteChip = true;
+        _muted = true;
+      });
+    } else if (msg == 'need_tap') {
+      _update(() => _adNeedsTap = true);
+    } else if (msg.startsWith('error|')) {
+      debugPrint('Ad WebView video error: $msg');
+    }
+  }
+
+  void _stopAdWebVideo() {
+    final wc = _adWebController;
+    if (wc == null) return;
+    try {
+      wc.runJavaScript(
+        "(function(){try{var v=document.getElementById('ahv'); if(v){v.pause(); v.muted=true; try{v.removeAttribute('src'); v.load();}catch(e){}}}catch(e){}})();",
+      );
+    } catch (_) {}
   }
 
   void _fireAdImpressionOnce() {
@@ -284,7 +506,17 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     final val = c.value;
 
     if (val.hasError) {
-      _finishAdAndProceed();
+      // Native ad failed mid-way -> switch to WebView ad if possible
+      final ad = _currentAd;
+      _finishAd(() {
+        if (ad != null && mounted) {
+          _startWebViewAd(ad).then((ok) {
+            if (!ok) _finishAdAndProceed();
+          });
+        } else {
+          _finishAdAndProceed();
+        }
+      });
       return;
     }
 
@@ -329,6 +561,14 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     final c = _adController;
     _adController = null;
     _isAdPlaying = false;
+    if (_useWebViewAd) {
+      _stopAdWebVideo();
+    }
+    _adWebController = null;
+    _useWebViewAd = false;
+    _adWebReady = false;
+    _adNeedsTap = false;
+
     if (c != null) {
       try {
         c.removeListener(_onAdTick);
@@ -350,6 +590,13 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     final c = _adController;
     _adController = null;
     _isAdPlaying = false;
+    if (_useWebViewAd) {
+      _stopAdWebVideo();
+    }
+    _adWebController = null;
+    _useWebViewAd = false;
+    _adWebReady = false;
+    _adNeedsTap = false;
     _currentAd = null;
     _adImpressionFired = false;
     _adStartTracked = false;
@@ -578,6 +825,7 @@ class VideoPlayerViewState extends State<VideoPlayerView> {
     _initTimeout?.cancel();
     _stopWebPolling();
     _detachedForMiniPip = false;
+    _setWakelock(true);
     if (_webController == null) {
       _stopWebVideo();
     }
@@ -887,6 +1135,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
               });
             }
           } else if (msg == 'play') {
+            _setWakelock(true);
             _update(() {
               _isPlaying = true;
               _showBigPlay = false;
@@ -895,6 +1144,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             _scheduleHide();
             _setAutoPip(true);
           } else if (msg == 'pause') {
+            _setWakelock(false);
             _update(() {
               _isPlaying = false;
               if (!_loading) _showBigPlay = true;
@@ -902,6 +1152,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             _hideTimer?.cancel();
             _setAutoPip(false);
           } else if (msg == 'ended') {
+            _setWakelock(false);
             _update(() {
               _isPlaying = false;
               _showBigPlay = true;
@@ -1179,6 +1430,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         await c.play();
         if (!mounted || gen != _gen || _controller != c) return;
         _update(() => _muted = false);
+        _setWakelock(true);
         await _setAutoPip(true);
       } catch (_) {
         if (!mounted || gen != _gen || _controller != c) return;
@@ -1191,6 +1443,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
             _showUnmuteChip = true;
             _muted = true;
           });
+          _setWakelock(true);
           await _setAutoPip(true);
         } catch (_) {
           _update(() => _showBigPlay = true);
@@ -1222,6 +1475,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
   void _showPlaybackError(String msg) {
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _setWakelock(false);
     _update(() {
       _loading = false;
       _error = msg;
@@ -1252,6 +1506,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
 
     if (val.isInitialized && dur.inMilliseconds > 0) {
       if (!_isPlaying && val.isPlaying) {
+        _setWakelock(true);
         _update(() {
           _isPlaying = true;
           _showBigPlay = false;
@@ -1281,6 +1536,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
         dur > Duration.zero) {
       _clearPosition();
       _setAutoPip(false);
+      _setWakelock(false);
       widget.onEnded?.call();
     }
   }
@@ -1341,15 +1597,36 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     if (c.value.isPlaying) {
       c.pause();
       _setAutoPip(false);
+      _setWakelock(false);
     } else {
       if (_mutedFallback) _unmute();
       c.play();
       _setAutoPip(true);
+      _setWakelock(true);
     }
     _showControlsTemporarily();
   }
 
   void _unmute() {
+    if (_isAdPlaying && _useWebViewAd && _adWebController != null) {
+      _adWebController?.runJavaScript(
+          "(function(){var v=document.getElementById('ahv'); if(v){v.muted=false; v.volume=1; v.play().catch(function(){});}})();");
+      _update(() {
+        _mutedFallback = false;
+        _showUnmuteChip = false;
+        _muted = false;
+      });
+      return;
+    }
+    if (_isAdPlaying && _adController != null) {
+      _adController?.setVolume(1);
+      _update(() {
+        _mutedFallback = false;
+        _showUnmuteChip = false;
+        _muted = false;
+      });
+      return;
+    }
     if (_useWebView) {
       _webController?.runJavaScript(
           '(function(){var v=document.getElementById("ahv")||document.querySelector("video"); if(v){v.muted=false; v.volume=1; var p=v.play(); if(p&&p.catch)p.catch(function(){});}})();');
@@ -1591,6 +1868,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
     _gen++;
     _initTimeout?.cancel();
     _setAutoPip(false);
+    _setWakelock(false);
     _stopWebPolling();
     _disposeAd();
     _pendingAdProceed = null;
@@ -1635,31 +1913,120 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
       );
     }
 
-    // Ad screen UI
+    // Ad screen UI (Native ExoPlayer OR WebView fallback)
     if (_isAdPlaying &&
-        _adController != null &&
-        _adController!.value.isInitialized) {
+        ((_adController != null && _adController!.value.isInitialized) ||
+            (_useWebViewAd && _adWebController != null))) {
       final skipEnabled = (_currentAd?.skipAfterSeconds ?? 5) < 9999;
+
+      Widget adVideoWidget;
+      if (_useWebViewAd && _adWebController != null) {
+        adVideoWidget = WebViewWidget(controller: _adWebController!);
+      } else {
+        adVideoWidget = Center(
+          child: AspectRatio(
+            aspectRatio: _adController!.value.aspectRatio,
+            child: VideoPlayer(_adController!),
+          ),
+        );
+      }
+
       return Container(
         color: Colors.black,
         child: Stack(
           fit: StackFit.expand,
           children: [
-            GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () {
-                final ct = _currentAd?.clickThrough;
-                if (ct != null && ct.isNotEmpty) {
-                  launchUrl(Uri.parse(ct), mode: LaunchMode.externalApplication);
-                }
-              },
-              child: Center(
-                child: AspectRatio(
-                  aspectRatio: _adController!.value.aspectRatio,
-                  child: VideoPlayer(_adController!),
+            if (_useWebViewAd && _adWebController != null)
+              Positioned.fill(child: adVideoWidget)
+            else
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    final ct = _currentAd?.clickThrough;
+                    if (ct != null && ct.isNotEmpty) {
+                      launchUrl(Uri.parse(ct),
+                          mode: LaunchMode.externalApplication);
+                    }
+                  },
+                  child: adVideoWidget,
                 ),
               ),
-            ),
+            if (_useWebViewAd && !_adWebReady)
+              const Positioned.fill(
+                child: IgnorePointer(
+                  child: Center(
+                    child: CircularProgressIndicator(color: Color(0xFFf5b041)),
+                  ),
+                ),
+              ),
+            if (_adNeedsTap)
+              Positioned.fill(
+                child: GestureDetector(
+                  onTap: () {
+                    _update(() => _adNeedsTap = false);
+                    if (_useWebViewAd && _adWebController != null) {
+                      _adWebController!.runJavaScript(
+                          "(function(){var v=document.getElementById('ahv'); if(v){v.muted=false; v.volume=1; v.play().catch(function(){});}})();");
+                    } else {
+                      _adController?.play();
+                    }
+                    _setWakelock(true);
+                  },
+                  child: Container(
+                    color: Colors.black54,
+                    child: const Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.play_circle_fill,
+                              color: Color(0xFFf5b041), size: 64),
+                          SizedBox(height: 10),
+                          Text(
+                            'TAP TO PLAY AD',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w800,
+                                fontSize: 12),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            if (_showUnmuteChip)
+              Positioned(
+                top: 12,
+                left: 0,
+                right: 0,
+                child: Center(
+                  child: GestureDetector(
+                    onTap: _unmute,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 6),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withOpacity(0.8),
+                        borderRadius: BorderRadius.circular(99),
+                        border: Border.all(color: Colors.white24),
+                      ),
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.volume_off, size: 14, color: Colors.white),
+                          SizedBox(width: 6),
+                          Text('Tap for sound',
+                              style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.white)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             Positioned(
               top: 12,
               left: 12,
@@ -1815,6 +2182,7 @@ video{position:absolute;top:0;left:0;width:100%;height:100%;object-fit:contain;b
                     _controller?.play();
                   }
                   _setAutoPip(true);
+                  _setWakelock(true);
                 },
                 child: Container(
                   color: Colors.black.withOpacity(0.35),
